@@ -1,0 +1,3952 @@
+--[[
+	CORSA LEGENDS [ALPHA] - CRIMINAL JOB AUTOMATION v4.4 (FULL)
+	Fluent UI | Tab Farm First | Clear Info Card | Instant Clean Stop
+	Safe Job Selection Gate | Accurate Stand Spot | Reliable Bubble & FPS Boost
+]]
+
+-- ============================================================================
+-- FLUENT UI LIBRARY (cache lokal + retry; gagal -> GUI dilewati, farm tetap jalan)
+-- ============================================================================
+local FLUENT_URL = "https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"
+local FLUENT_CACHE = "CorsaHub/fluent_main.lua"
+local SAVE_URL = "https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua"
+local SAVE_CACHE = "CorsaHub/fluent_save.lua"
+
+local function GetSafeGuiParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			return hui
+		end
+	end
+	local okCore, core = pcall(function() return game:GetService("CoreGui") end)
+	if okCore and typeof(core) == "Instance" then
+		return core
+	end
+	local lp = game:GetService("Players").LocalPlayer
+	return lp and lp:FindFirstChildOfClass("PlayerGui") or game:GetService("Workspace")
+end
+
+local GUI_PARENT = GetSafeGuiParent()
+
+local function FetchCached(url, cachePath)
+	if readfile and isfile then
+		local ok, body = pcall(readfile, cachePath)
+		if ok and type(body) == "string" and #body > 2000 then
+			return body
+		end
+	end
+	for _ = 1, 4 do
+		local ok, body = pcall(function() return game:HttpGet(url, true) end)
+		if ok and type(body) == "string" and #body > 2000 then
+			if writefile then pcall(writefile, cachePath, body) end
+			return body
+		end
+		task.wait(0.7)
+	end
+	return nil
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local PathfindingService = game:GetService("PathfindingService")
+local Lighting = game:GetService("Lighting")
+local GuiService = game:GetService("GuiService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Hanya satu instance aktif: bersihkan instance lama sebelum inisialisasi.
+local HUB_OLD = getgenv().CORSA_CRIMINAL_HUB
+if HUB_OLD then
+	pcall(function() HUB_OLD.Cleanup() end)
+end
+local FLUENT_OLD = getgenv().Fluent
+if FLUENT_OLD then
+	pcall(function() FLUENT_OLD:Destroy() end)
+	pcall(function() if FLUENT_OLD.GUI then FLUENT_OLD.GUI:Destroy() end end)
+	getgenv().Fluent = nil
+end
+for _, parentObj in ipairs({ GUI_PARENT, game:GetService("CoreGui") }) do
+	if typeof(parentObj) == "Instance" then
+		for _, gui in ipairs(parentObj:GetChildren()) do
+			if gui:IsA("ScreenGui") and (gui.Name == "CorsaFarmOverlay" or gui.Name == "CorsaMinButton") then
+				pcall(function() gui:Destroy() end)
+			end
+		end
+	end
+end
+local charOld = LocalPlayer and LocalPlayer.Character
+if charOld then
+	for _, d in ipairs(charOld:GetDescendants()) do
+		if d:IsA("BillboardGui") and (d.Name == "CorsaFarmStatus" or d.Name == "CorsaFarmOverlay") then
+			pcall(function() d:Destroy() end)
+		end
+	end
+end
+
+local Fluent
+do
+	local body = FetchCached(FLUENT_URL, FLUENT_CACHE)
+	if body then
+		local ok, lib = pcall(function() return loadstring(body)() end)
+		if ok and type(lib) == "table" then Fluent = lib end
+	end
+	local saveBody = FetchCached(SAVE_URL, SAVE_CACHE)
+	if saveBody and Fluent then
+		local ok, sm = pcall(function() return loadstring(saveBody)() end)
+		if ok and type(sm) == "table" then pcall(function() sm:SetLibrary(Fluent) end) end
+	end
+end
+
+-- ============================================================================
+-- KONFIGURASI
+-- ============================================================================
+local CONFIG = {
+	TeamName = "Criminal",
+	PostRobCooldown = 45,
+	FailedStartCooldown = 15,
+	MaxRobWait = 90,
+	MinCashEst = 4000,
+	TravelSpeed = 800,
+	MaxStepPerFrame = 40,
+	GroundOffset = 3.0,
+	PathChunk = 1800,
+	PathTimeBudget = 7,
+	AgentRadius = 1.5,
+	AgentHeight = 4,
+	WalkSpeed = 120,
+	DefaultWalkSpeed = 16,
+	HeistTimeout = 75,
+	DropoffTimeout = 45,
+	MaxExtraTravelLoops = 10,
+	CacheMaxAge = 300,
+}
+
+local TARGETS = {
+	{ id = "BankHeist", name = "Central Bank", pos = Vector3.new(1042, 7, 105), cashEst = 12000, priority = 1 },
+	{ id = "DowntownGasHeist", name = "Downtown Gas Station", pos = Vector3.new(11356, 4, -883), cashEst = 9000, priority = 2 },
+	{ id = "FastMart", name = "Fast Mart", pos = Vector3.new(12142, 6, -1531), cashEst = 8000, priority = 3 },
+	{ id = "CityGasHeist", name = "City Gas Station", pos = Vector3.new(-1471, 5, 1457), cashEst = 6000, priority = 4 },
+	{ id = "PizzaHeist", name = "City Pizza Place", pos = Vector3.new(-1087, 7, 1455), cashEst = 5000, priority = 5 },
+	{ id = "Burger", name = "Burger Zone", pos = Vector3.new(10476, 6, -2172), cashEst = 5000, priority = 6 },
+	{ id = "Koffee", name = "Kenny's Koffee", pos = Vector3.new(10529, 6, -1842), cashEst = 5000, priority = 7 },
+	{ id = "McDunno", name = "McDunno", pos = Vector3.new(-1408, 6, 2355), cashEst = 4000, priority = 8 },
+}
+
+local DROPOFF_INFO = {
+	["The Depot"] = Vector3.new(4970, 3, 139),
+	Safehouse = Vector3.new(3158, 4.5, 12),
+	["Midnight Market"] = Vector3.new(10490, 17, -2218),
+	["The Exchange"] = Vector3.new(1131, 3, 2442),
+	Lakeside = Vector3.new(-534, 4, -1731),
+}
+
+local Remotes = {}
+local function GetRemotes()
+	if Remotes.GetPlayerData and Remotes.RobberyUI and Remotes.RobberyDropoff and Remotes.NotifyEvent then
+		return Remotes
+	end
+	local rem = ReplicatedStorage:FindFirstChild("Remotes")
+	if not rem then return nil end
+	Remotes = {
+		GetJobData = rem:FindFirstChild("getJobData"),
+		GetPlayerData = rem:FindFirstChild("getPlayerData"),
+		RobberyUI = rem:FindFirstChild("RobberyUI"),
+		RobberyHeistLocations = rem:FindFirstChild("RobberyHeistLocations"),
+		RobberyDropoff = rem:FindFirstChild("RobberyDropoff"),
+		NotifyEvent = rem:FindFirstChild("notifyEvent"),
+	}
+	return Remotes
+end
+
+-- ============================================================================
+-- TEMA (kontras tinggi & jelas terbaca)
+-- ============================================================================
+local THEME = {
+	Background = Color3.fromRGB(16, 10, 14),
+	Accent = Color3.fromRGB(244, 114, 182),
+	AccentLight = Color3.fromRGB(255, 182, 218),
+	Text = Color3.fromRGB(255, 255, 255),
+	TextMuted = Color3.fromRGB(224, 202, 218),
+	Success = Color3.fromRGB(88, 220, 148),
+	Warning = Color3.fromRGB(255, 206, 92),
+	Error = Color3.fromRGB(255, 96, 116),
+	Info = Color3.fromRGB(120, 205, 255),
+	Card = Color3.fromRGB(28, 18, 25),
+	Border = Color3.fromRGB(122, 74, 106),
+}
+
+-- ============================================================================
+-- WORKFLOW PHASE & STATE
+-- ============================================================================
+local PHASE = {
+	IDLE = "Standby",
+	LOCKED = "Robbery Terkunci",
+	JOIN_TEAM = "Cek Tim",
+	SCAN_TARGET = "Pindai Target",
+	TO_HEIST = "Menuju Heist",
+	START_HEIST = "Mulai Heist",
+	ROB_TIMER = "Timer Rob",
+	WAIT_DROPOFF = "Tunggu Dropoff",
+	TO_DROPOFF = "Ke Dropoff",
+	CASHOUT = "Jual Loot",
+	DRAINING = "Menyelesaikan",
+	PANIC = "Dihentikan Paksa",
+}
+
+local State = {
+	Running = false,
+	StopRequested = false,
+	Draining = false,
+	Panic = false,
+	RunGen = 0,
+	SellRetries = 0,
+	Phase = PHASE.IDLE,
+	Step = "Siap",
+	ActionSummary = "Siap memulai siklus perampokan",
+	OutcomeSummary = "Belum ada rampokan selesai",
+	CycleId = 0,
+	Target = nil,
+	TargetName = "-",
+	RobberyLocked = false,
+	RobberyUnlockEnd = 0,
+	RobberyUnlockLeft = 0,
+	JobRole = "-",
+	TeamJoinAttempts = 0,
+	SessionGain = 0,
+	TotalRobs = 0,
+	CurrentCash = 0,
+	CashBefore = 0,
+	LastDelta = 0,
+	HeistActive = false,
+	HeistStartedSeen = false,
+	LootSecuredSeen = false,
+	HeistEndTime = 0,
+	DropoffActive = false,
+	DropoffExpireTime = 0,
+	DropoffPayload = nil,
+	CurrentDropoffName = nil,
+	CurrentDropoffPos = nil,
+	HeistLocations = {},
+	ServerHint = "",
+	TravelProgress = 0,
+	TravelDistance = 0,
+	TravelRemaining = 0,
+	TravelGoal = "-",
+	RobTimerLeft = 0,
+	CooldownLeft = 0,
+	AntiAFK = true,
+	LowGraphics = false,
+	Overlay = true,
+	ValidationFlags = {
+		teamVerified = false,
+		jobValidated = false,
+		promptTriggered = false,
+		heistStarted = false,
+		deliveryCompleted = false,
+		cashoutCompleted = false,
+	},
+	LocationCooldowns = {},
+	ActiveThread = nil,
+}
+
+local DynamicTargets = {}
+local FarmToggleRef = nil
+local SyncingToggle = false
+local LastTargetId = nil
+local CORSA_UNLOADED = false
+
+local function IsRunActive(gen)
+	return not CORSA_UNLOADED and State.Running and not State.StopRequested and not State.Panic and State.RunGen == gen
+end
+
+local function SetPhase(phaseLabel, stepLabel, actionText)
+	State.Phase = phaseLabel
+	if stepLabel then State.Step = stepLabel end
+	if actionText then State.ActionSummary = actionText end
+end
+
+local function HasActiveRobProgress()
+	return State.HeistActive == true
+		or State.LootSecuredSeen == true
+		or State.DropoffActive == true
+		or ToVector3(State.CurrentDropoffPos) ~= nil
+end
+
+-- ============================================================================
+-- HELPER DASAR & NORMALISASI DATA
+-- ============================================================================
+local function GetCash()
+	local r = GetRemotes()
+	local fn = r and r.GetPlayerData
+	if not fn or not fn:IsA("RemoteFunction") then return -1 end
+	local ok, data = pcall(function() return fn:InvokeServer() end)
+	if ok and type(data) == "table" and type(data.Cash) == "number" then
+		return data.Cash
+	end
+	return -1
+end
+
+local function GetCharacter()
+	local char = LocalPlayer.Character
+	if not char then return nil, nil, nil end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hrp:IsA("BasePart") and hum) then return nil, nil, nil end
+	return char, hrp, hum
+end
+
+local function Flat(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+function ToVector3(v)
+	if typeof(v) == "Vector3" then return v end
+	if typeof(v) == "CFrame" then return v.Position end
+	if type(v) == "table" then
+		local x = v.X or v.x or v[1]
+		local y = v.Y or v.y or v[2]
+		local z = v.Z or v.z or v[3]
+		if type(x) == "number" and type(y) == "number" and type(z) == "number" then
+			return Vector3.new(x, y, z)
+		end
+		if v.pos ~= nil then return ToVector3(v.pos) end
+		if v.position ~= nil then return ToVector3(v.position) end
+		if v.cframe ~= nil then return ToVector3(v.cframe) end
+	end
+	return nil
+end
+
+-- Timer heist/dropoff dikirim server dalam domain time() (uptime game),
+-- persis seperti yang dipakai client asli game (v_u_209 - time()).
+-- readyAt daftar lokasi pakai domain epoch (GetServerTimeNow).
+local function NormalizeDeadline(rawTs, rawDur)
+	local nowTimer = time()
+	local ts = tonumber(rawTs)
+	if ts and ts > 0 then
+		if ts > 100000000 then
+			-- Kiriman epoch: konversi ke domain time() pakai offset server.
+			local offset = Workspace:GetServerTimeNow() - nowTimer
+			return ts - offset
+		end
+		return ts
+	end
+	local dur = tonumber(rawDur)
+	if dur and dur > 0 then
+		return nowTimer + dur
+	end
+	return 0
+
+end
+
+local function LookupDropoffPos(name)
+	if type(name) ~= "string" or #name == 0 then return nil end
+	local clean = name:match("^%s*(.-)%s*$")
+	if DROPOFF_INFO[clean] then return DROPOFF_INFO[clean], clean end
+	local lower = clean:lower()
+	for k, v in pairs(DROPOFF_INFO) do
+		if k:lower() == lower or lower:find(k:lower(), 1, true) or k:lower():find(lower, 1, true) then
+			return v, k
+		end
+	end
+	return nil, clean
+end
+
+local function FormatCash(n)
+	if n < 0 then return "$?" end
+	local s = tostring(math.floor(n))
+	local out = ""
+	local cnt = 0
+	for i = #s, 1, -1 do
+		out = s:sub(i, i) .. out
+		cnt = cnt + 1
+		if cnt % 3 == 0 and i > 1 then out = "." .. out end
+	end
+	return "$" .. out
+end
+
+local function FormatDistance(studs)
+	local d = math.max(0, tonumber(studs) or 0)
+	if d >= 1000 then
+		return string.format("%.1fk", d / 1000)
+	end
+	return tostring(math.floor(d)) .. "s"
+end
+
+-- ============================================================================
+-- DETEKSI STATUS UNLOCK/LOCK ROBBERY & JOB DARI SERVER + UI
+-- ============================================================================
+local function ParseUnlockSeconds(str)
+	if type(str) ~= "string" then return nil end
+	local lower = str:lower()
+	local mins = tonumber(lower:match("(%d+)%s*m"))
+	local secs = tonumber(lower:match("unlock%s+in%s+(%d+)%s*s")) or tonumber(lower:match("(%d+)%s*s"))
+	if mins or secs then
+		return (mins or 0) * 60 + (secs or 0)
+	end
+	return nil
+end
+
+local function ScanRobberyLockFromUI()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pg then return false, 0 end
+	for _, lbl in ipairs(pg:GetDescendants()) do
+		if lbl:IsA("TextLabel") or lbl:IsA("TextButton") then
+			local txt = tostring(lbl.Text or "")
+			local low = txt:lower()
+			if low:find("robberies unlock", 1, true) or low:find("unlock in", 1, true) then
+				-- Hanya percaya label di GUI yang memang soal robbery; teks lain
+				-- (misal UMKM sistem) bisa memuat kata "unlock in" dan salah blok.
+				local node = lbl
+				local isRobberyGui = false
+				while node and node ~= pg do
+					if string.find(string.lower(node.Name), "rob", 1, true) then
+						isRobberyGui = true
+						break
+					end
+					node = node.Parent
+				end
+				if not isRobberyGui then continue end
+				local secs = ParseUnlockSeconds(txt)
+				if secs and secs > 0 then
+					return true, secs
+				end
+			end
+		end
+	end
+	return false, 0
+end
+
+local SYNC_JOB_TTL = 0.45
+local SyncJobCache = { At = 0, Unlocked = true, Left = 0 }
+
+local function SyncJobAndRobberyStatus(force)
+	-- Throttle: fungsi ini dipanggil dari banyak tempat (loop trigger, dropoff,
+	-- UI). Tanpa throttle ia membanjiri GetJobData dan memindai seluruh PlayerGui.
+	local nowClock = os.clock()
+	if not force and (nowClock - SyncJobCache.At) < SYNC_JOB_TTL then
+		return SyncJobCache.Unlocked, SyncJobCache.Left
+	end
+	SyncJobCache.At = nowClock
+
+	local rem = GetRemotes()
+	if rem and rem.GetJobData and rem.GetJobData:IsA("RemoteFunction") then
+		local ok, jobInfo = pcall(function() return rem.GetJobData:InvokeServer() end)
+		if ok and type(jobInfo) == "table" then
+			local roleCandidate = jobInfo.job or jobInfo.Job or jobInfo.role or jobInfo.Role or jobInfo.team or jobInfo.Team
+			if type(roleCandidate) == "string" and #roleCandidate > 0 then
+				State.JobRole = roleCandidate
+			end
+			local ul = jobInfo.robberyUnlocked
+			if ul == nil then ul = jobInfo.unlocked end
+			if ul == nil then ul = jobInfo.canRob end
+			if ul ~= nil then
+				State.RobberyLocked = (ul == false)
+			end
+			local remSec = tonumber(jobInfo.unlockIn or jobInfo.timeLeft or jobInfo.robberyCooldown or jobInfo.cooldown)
+			if remSec and remSec > 0 then
+				State.RobberyLocked = true
+				State.RobberyUnlockEnd = Workspace:GetServerTimeNow() + remSec
+			end
+		end
+	end
+
+	local uiLocked, uiSecs = ScanRobberyLockFromUI()
+	if uiLocked and uiSecs > 0 then
+		State.RobberyLocked = true
+		State.RobberyUnlockEnd = Workspace:GetServerTimeNow() + uiSecs
+	elseif State.RobberyUnlockEnd > 0 and Workspace:GetServerTimeNow() >= State.RobberyUnlockEnd then
+		State.RobberyLocked = false
+		State.RobberyUnlockEnd = 0
+	end
+
+	State.RobberyUnlockLeft = State.RobberyLocked and math.max(0, math.ceil(State.RobberyUnlockEnd - Workspace:GetServerTimeNow())) or 0
+	SyncJobCache.Unlocked = not State.RobberyLocked
+	SyncJobCache.Left = State.RobberyUnlockLeft
+	return SyncJobCache.Unlocked, SyncJobCache.Left
+end
+
+-- ============================================================================
+-- KONTROL KECEPATAN
+-- ============================================================================
+local SpeedCtl = { Saved = nil }
+
+local function ApplyFarmSpeed()
+	local _, _, hum = GetCharacter()
+	if not hum then return end
+	if not SpeedCtl.Saved then
+		local normal = (hum.WalkSpeed > 0 and hum.WalkSpeed <= 24) and hum.WalkSpeed or CONFIG.DefaultWalkSpeed
+		SpeedCtl.Saved = {
+			WalkSpeed = normal,
+			JumpPower = hum.JumpPower,
+			JumpHeight = hum.JumpHeight,
+			UseJumpPower = hum.UseJumpPower,
+		}
+	end
+	hum.WalkSpeed = CONFIG.WalkSpeed
+end
+
+local function RestoreNormalSpeed()
+	local _, hrp, hum = GetCharacter()
+	if hum and SpeedCtl.Saved then
+		hum.WalkSpeed = SpeedCtl.Saved.WalkSpeed
+		hum.UseJumpPower = SpeedCtl.Saved.UseJumpPower
+		hum.JumpPower = SpeedCtl.Saved.JumpPower
+		hum.JumpHeight = SpeedCtl.Saved.JumpHeight
+	end
+	if hrp then
+		pcall(function()
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end)
+	end
+	SpeedCtl.Saved = nil
+end
+
+-- ============================================================================
+-- ANTI-AFK (TERKUNCI SELALU ON)
+-- ============================================================================
+local AntiAFK = { Enabled = true, Conn = nil, LastBeat = 0, Beats = 0 }
+
+local function AntiAFKBeat()
+	local ok = pcall(function()
+		local vu = game:GetService("VirtualUser")
+		vu:CaptureController()
+		vu:ClickButton2(Vector2.new())
+	end)
+	if ok then
+		AntiAFK.Beats = AntiAFK.Beats + 1
+		AntiAFK.LastBeat = os.clock()
+	end
+	return ok
+end
+
+local function AntiAFKStart()
+	if AntiAFK.Conn then return end
+	AntiAFK.Enabled = true
+	State.AntiAFK = true
+	AntiAFK.Conn = LocalPlayer.Idled:Connect(function()
+		if AntiAFK.Enabled then AntiAFKBeat() end
+	end)
+	task.spawn(function()
+		while AntiAFK.Conn and not CORSA_UNLOADED do
+			task.wait(60)
+			if AntiAFK.Enabled and not CORSA_UNLOADED then AntiAFKBeat() end
+		end
+	end)
+end
+
+task.spawn(function()
+	while not CORSA_UNLOADED do
+		task.wait(20)
+		if CORSA_UNLOADED then break end
+		AntiAFK.Enabled = true
+		State.AntiAFK = true
+		if not AntiAFK.Conn then AntiAFKStart() end
+	end
+end)
+AntiAFKStart()
+
+-- ============================================================================
+-- MODE GRAFIS (FPS BOOST / POTATO) - aman, bisa dipulihkan penuh
+--   Ringan : bayangan global, blur/bloom/DOF, dekorasi & ombak terrain
+--   Potato : Ringan + kualitas render 1 + partikel/beam/trail + CastShadow part
+-- ============================================================================
+local GFX_POST_CLASSES = {
+	BloomEffect = true,
+	BlurEffect = true,
+	DepthOfFieldEffect = true,
+	SunRaysEffect = true,
+}
+
+local GFX_FX_CLASSES = {
+	ParticleEmitter = true,
+	Beam = true,
+	Trail = true,
+	Smoke = true,
+	Fire = true,
+	Sparkles = true,
+}
+
+local LowGFX = {
+	Active = false,
+	Mode = "Off",
+	Saved = nil,
+	Gen = 0,
+	ScanConn = nil,
+	PostSet = {},
+	PostChanged = {},
+	PartSet = {},
+	PartChanged = {},
+	FxSet = {},
+	FxChanged = {},
+	QualitySaved = nil,
+	QualityApplied = false,
+}
+
+local GFX_MODES = { Off = true, Ringan = true, Potato = true }
+
+local function GfxPCall(fn, fallback)
+	local ok, v = pcall(fn)
+	if ok and v ~= nil then return v end
+	return fallback
+end
+
+local function GfxUserSettings()
+	local ok, us = pcall(function() return game:GetService("UserSettings") end)
+	if ok and us then return us end
+	ok, us = pcall(function() return UserSettings() end)
+	if ok and us then return us end
+	return nil
+end
+
+local function GfxSaveBase()
+	if LowGFX.Saved then return end
+	local terrain = Workspace:FindFirstChildOfClass("Terrain")
+	LowGFX.Saved = {
+		GlobalShadows = GfxPCall(function() return Lighting.GlobalShadows end, true),
+		Brightness = GfxPCall(function() return Lighting.Brightness end, 2),
+		EnvironmentDiffuseScale = GfxPCall(function() return Lighting.EnvironmentDiffuseScale end, 1),
+		EnvironmentSpecularScale = GfxPCall(function() return Lighting.EnvironmentSpecularScale end, 1),
+		WaterWaveSize = terrain and GfxPCall(function() return terrain.WaterWaveSize end, 0) or nil,
+		WaterWaveSpeed = terrain and GfxPCall(function() return terrain.WaterWaveSpeed end, 0) or nil,
+		Decoration = terrain and GfxPCall(function() return terrain.Decoration end, true) or nil,
+	}
+end
+
+local function GfxApplyBase()
+	pcall(function() Lighting.GlobalShadows = false end)
+	pcall(function() Lighting.Brightness = 1 end)
+	pcall(function() Lighting.EnvironmentDiffuseScale = 0 end)
+	pcall(function() Lighting.EnvironmentSpecularScale = 0 end)
+	local terrain = Workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		pcall(function() terrain.Decoration = false end)
+		pcall(function() terrain.WaterWaveSize = 0 end)
+		pcall(function() terrain.WaterWaveSpeed = 0 end)
+	end
+	for _, obj in ipairs(Lighting:GetChildren()) do
+		if GFX_POST_CLASSES[obj.ClassName] and not LowGFX.PostSet[obj] then
+			if GfxPCall(function() return obj.Enabled end, false) then
+				LowGFX.PostSet[obj] = true
+				pcall(function() obj.Enabled = false end)
+				table.insert(LowGFX.PostChanged, obj)
+			end
+		end
+	end
+end
+
+local function GfxRestoreBase()
+	local saved = LowGFX.Saved
+	if saved then
+		pcall(function() Lighting.GlobalShadows = saved.GlobalShadows end)
+		pcall(function() Lighting.Brightness = saved.Brightness end)
+		pcall(function() Lighting.EnvironmentDiffuseScale = saved.EnvironmentDiffuseScale end)
+		pcall(function() Lighting.EnvironmentSpecularScale = saved.EnvironmentSpecularScale end)
+		local terrain = Workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			if saved.Decoration ~= nil then pcall(function() terrain.Decoration = saved.Decoration end) end
+			if saved.WaterWaveSize ~= nil then pcall(function() terrain.WaterWaveSize = saved.WaterWaveSize end) end
+			if saved.WaterWaveSpeed ~= nil then pcall(function() terrain.WaterWaveSpeed = saved.WaterWaveSpeed end) end
+		end
+	end
+	for _, obj in ipairs(LowGFX.PostChanged) do
+		pcall(function() if obj and obj.Parent then obj.Enabled = true end end)
+	end
+	table.clear(LowGFX.PostChanged)
+	table.clear(LowGFX.PostSet)
+	LowGFX.Saved = nil
+end
+
+local function GfxApplyQuality()
+	local us = GfxUserSettings()
+	if not us then return false end
+	local gs = GfxPCall(function() return us.GameSettings end, nil)
+	if not gs then return false end
+	if LowGFX.QualitySaved == nil then
+		LowGFX.QualitySaved = GfxPCall(function() return gs.SavedQualityLevel end, nil)
+	end
+	local ok = pcall(function() gs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1 end)
+	LowGFX.QualityApplied = ok
+	return ok
+end
+
+local function GfxRestoreQuality()
+	if not LowGFX.QualityApplied then return end
+	local us = GfxUserSettings()
+	local gs = us and GfxPCall(function() return us.GameSettings end, nil) or nil
+	if gs and LowGFX.QualitySaved ~= nil then
+		pcall(function() gs.SavedQualityLevel = LowGFX.QualitySaved end)
+	end
+	LowGFX.QualityApplied = false
+	LowGFX.QualitySaved = nil
+end
+
+local function GfxKillObject(desc)
+	if desc:IsA("BasePart") then
+		if LowGFX.PartSet[desc] then return end
+		if GfxPCall(function() return desc.CastShadow end, false) then
+			LowGFX.PartSet[desc] = true
+			pcall(function() desc.CastShadow = false end)
+			table.insert(LowGFX.PartChanged, desc)
+		end
+		return
+	end
+	if GFX_FX_CLASSES[desc.ClassName] then
+		if LowGFX.FxSet[desc] then return end
+		if GfxPCall(function() return desc.Enabled end, false) then
+			LowGFX.FxSet[desc] = true
+			pcall(function() desc.Enabled = false end)
+			table.insert(LowGFX.FxChanged, desc)
+		end
+	end
+end
+
+local function GfxStartDynamic()
+	LowGFX.Gen = LowGFX.Gen + 1
+	local gen = LowGFX.Gen
+	if LowGFX.ScanConn then
+		LowGFX.ScanConn:Disconnect()
+		LowGFX.ScanConn = nil
+	end
+	LowGFX.ScanConn = Workspace.DescendantAdded:Connect(function(desc)
+		if LowGFX.Mode ~= "Potato" or gen ~= LowGFX.Gen then return end
+		pcall(GfxKillObject, desc)
+	end)
+	task.spawn(function()
+		local batch = 0
+		for _, desc in ipairs(Workspace:GetDescendants()) do
+			if CORSA_UNLOADED or gen ~= LowGFX.Gen or LowGFX.Mode ~= "Potato" then return end
+			GfxKillObject(desc)
+			batch = batch + 1
+			if batch >= 300 then
+				batch = 0
+				task.wait()
+			end
+		end
+	end)
+end
+
+local function GfxStopDynamic()
+	LowGFX.Gen = LowGFX.Gen + 1
+	if LowGFX.ScanConn then
+		LowGFX.ScanConn:Disconnect()
+		LowGFX.ScanConn = nil
+	end
+	for _, obj in ipairs(LowGFX.PartChanged) do
+		pcall(function() if obj and obj.Parent then obj.CastShadow = true end end)
+	end
+	table.clear(LowGFX.PartChanged)
+	table.clear(LowGFX.PartSet)
+	for _, obj in ipairs(LowGFX.FxChanged) do
+		pcall(function() if obj and obj.Parent then obj.Enabled = true end end)
+	end
+	table.clear(LowGFX.FxChanged)
+	table.clear(LowGFX.FxSet)
+end
+
+local function ApplyGraphicsMode(mode)
+	if type(mode) ~= "string" or not GFX_MODES[mode] then
+		mode = mode and "Ringan" or "Off"
+	end
+	if mode == LowGFX.Mode then return true, mode end
+
+	if mode == "Off" then
+		GfxStopDynamic()
+		GfxRestoreQuality()
+		GfxRestoreBase()
+		LowGFX.Mode = "Off"
+		LowGFX.Active = false
+		State.LowGraphics = false
+		return true, mode
+	end
+
+	if LowGFX.Mode == "Off" then
+		GfxSaveBase()
+	end
+	GfxApplyBase()
+	LowGFX.Mode = mode
+	LowGFX.Active = true
+	State.LowGraphics = true
+
+	if mode == "Potato" then
+		GfxApplyQuality()
+		GfxStartDynamic()
+	else
+		GfxStopDynamic()
+		GfxRestoreQuality()
+	end
+	return true, mode
+end
+
+local function ApplyLowGraphics(on)
+	if on then
+		if LowGFX.Mode == "Potato" then return ApplyGraphicsMode("Potato") end
+		return ApplyGraphicsMode("Ringan")
+	end
+	return ApplyGraphicsMode("Off")
+end
+
+-- ============================================================================
+-- HEAD OVERLAY (proporsional, tanpa raw log, aman di tepi layar & respawn)
+-- ============================================================================
+local Overlay = {
+	Gui = nil,
+	Frame = nil,
+	Lines = {},
+	Head = nil,
+	RenderConn = nil,
+	On = true,
+	Built = false,
+}
+
+local OVERLAY_NAME = "CorsaFarmOverlay"
+local OVERLAY_W = 264
+local OVERLAY_H = 84
+
+local function OverlayDestroy()
+	if Overlay.RenderConn then
+		pcall(function() Overlay.RenderConn:Disconnect() end)
+	end
+	Overlay.RenderConn = nil
+	if Overlay.Gui then
+		pcall(function() Overlay.Gui:Destroy() end)
+	end
+	Overlay.Gui, Overlay.Frame, Overlay.Lines, Overlay.Head = nil, nil, {}, nil
+	Overlay.Built = false
+end
+
+local function OverlayBuild()
+	OverlayDestroy()
+	local char = LocalPlayer.Character
+	if not char then return false end
+	local anchor = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+	if not anchor then return false end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = OVERLAY_NAME
+	sg.ResetOnSpawn = false
+	sg.IgnoreGuiInset = true
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	sg.DisplayOrder = 500
+	sg.Parent = GUI_PARENT
+
+	local card = Instance.new("Frame")
+	card.Name = "Card"
+	card.AnchorPoint = Vector2.new(0.5, 1)
+	card.Size = UDim2.fromOffset(OVERLAY_W, OVERLAY_H)
+	card.BackgroundColor3 = THEME.Background
+	card.BackgroundTransparency = 0.08
+	card.BorderSizePixel = 0
+	card.Visible = false
+	card.Parent = sg
+
+	local corner = Instance.new("UICorner", card)
+	corner.CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", card)
+	stroke.Color = THEME.Accent
+	stroke.Thickness = 1.2
+	stroke.Transparency = 0.2
+
+	local pad = Instance.new("UIPadding", card)
+	pad.PaddingTop = UDim.new(0, 6)
+	pad.PaddingBottom = UDim.new(0, 6)
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 8)
+
+	for i = 1, 4 do
+		local line = Instance.new("TextLabel")
+		line.Name = "Line" .. i
+		line.Size = UDim2.new(1, 0, 0, 16)
+		line.Position = UDim2.new(0, 0, 0, (i - 1) * 18)
+		line.BackgroundTransparency = 1
+		line.Font = (i == 1) and Enum.Font.GothamBold or Enum.Font.Gotham
+		line.TextSize = (i == 1) and 11 or 10
+		line.TextColor3 = (i == 1) and THEME.AccentLight or ((i == 2) and THEME.Text or THEME.TextMuted)
+		line.TextXAlignment = Enum.TextXAlignment.Left
+		line.TextTruncate = Enum.TextTruncate.AtEnd
+		line.Parent = card
+		Overlay.Lines[i] = line
+	end
+
+	Overlay.Gui, Overlay.Frame, Overlay.Head, Overlay.Built = sg, card, anchor, true
+
+	Overlay.RenderConn = RunService.RenderStepped:Connect(function()
+		if not Overlay.Built or not Overlay.Frame then return end
+		if not (State.Overlay and State.Running) then
+			Overlay.Frame.Visible = false
+			return
+		end
+		local cam = Workspace.CurrentCamera
+		if not cam then return end
+		local head = Overlay.Head
+		if not head or not head.Parent then
+			local c = LocalPlayer.Character
+			head = c and (c:FindFirstChild("Head") or c:FindFirstChild("HumanoidRootPart"))
+			if not head then
+				Overlay.Frame.Visible = false
+				return
+			end
+			Overlay.Head = head
+		end
+		local world = head.Position + Vector3.new(0, 3.3, 0)
+		local vp, onScreen = cam:WorldToViewportPoint(world)
+		if not onScreen or vp.Z <= 0 then
+			Overlay.Frame.Visible = false
+			return
+		end
+		local vpSize = cam.ViewportSize
+		local halfW = OVERLAY_W * 0.5
+		local clampedX = math.clamp(vp.X, halfW + 8, math.max(halfW + 8, vpSize.X - halfW - 8))
+		local clampedY = math.clamp(vp.Y, OVERLAY_H + 10, math.max(OVERLAY_H + 10, vpSize.Y - 10))
+		Overlay.Frame.Visible = true
+		Overlay.Frame.Position = UDim2.fromOffset(clampedX, clampedY)
+	end)
+	return true
+end
+
+LocalPlayer.CharacterAdded:Connect(function(newChar)
+	Overlay.Head = newChar:FindFirstChild("Head") or newChar:FindFirstChild("HumanoidRootPart")
+	if not State.Running or not State.Overlay then return end
+	task.wait(0.35)
+	if State.Running and State.Overlay then
+		OverlayBuild()
+	end
+end)
+
+local function OverlayUpdate()
+	if not (State.Overlay and State.Running) then
+		if Overlay.Frame then Overlay.Frame.Visible = false end
+		return
+	end
+	if not Overlay.Built and not OverlayBuild() then return end
+	local L = Overlay.Lines
+	if not L[1] then return end
+
+	local modeTag = State.Draining and "DRAIN" or "AKTIF"
+	L[1].Text = string.format("%s • Siklus #%d • %s", modeTag, State.CycleId, State.Phase)
+
+	local targetTxt = tostring(State.Target and State.Target.name or State.TargetName)
+	if State.CurrentDropoffName and (State.DropoffActive or State.LootSecuredSeen or State.Phase == PHASE.TO_DROPOFF or State.Phase == PHASE.CASHOUT) then
+		L[2].Text = string.format("Rute: %s -> %s", targetTxt, tostring(State.CurrentDropoffName))
+	else
+		L[2].Text = "Target: " .. targetTxt .. " (" .. State.Step .. ")"
+	end
+
+	local progParts = {}
+	if State.RobberyLocked and State.RobberyUnlockLeft > 0 then
+		table.insert(progParts, "Robbery unlock " .. State.RobberyUnlockLeft .. "d")
+	end
+	if State.HeistActive and State.HeistEndTime > 0 then
+		local left = math.max(0, math.ceil(State.HeistEndTime - time()))
+		table.insert(progParts, "Timer rob " .. left .. "d")
+	elseif State.HeistActive then
+		table.insert(progParts, "Rob berjalan")
+	end
+	if State.DropoffActive and State.DropoffExpireTime > 0 then
+		local dLeft = math.max(0, math.ceil(State.DropoffExpireTime - time()))
+		table.insert(progParts, "Dropoff " .. dLeft .. "d")
+	end
+	if State.TravelProgress > 0 and State.TravelProgress < 1 then
+		table.insert(progParts, string.format("Jalan %d%% (sisa %s)", math.floor(State.TravelProgress * 100), FormatDistance(State.TravelRemaining)))
+	elseif State.CooldownLeft > 0 then
+		table.insert(progParts, "Jeda " .. math.ceil(State.CooldownLeft) .. "d")
+	end
+	if #progParts == 0 then
+		table.insert(progParts, State.ActionSummary)
+	end
+	L[3].Text = table.concat(progParts, " • ")
+	L[4].Text = string.format("Kas %s • Sesi +%s • Selesai %d", FormatCash(State.CurrentCash), FormatCash(State.SessionGain), State.TotalRobs)
+end
+
+-- ============================================================================
+-- PENCARIAN PART, PROMPT & POSISI BERDIRI AKURAT
+-- ============================================================================
+local function FindPromptInPart(part)
+	if not part then return nil end
+	for _, desc in ipairs(part:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then return desc end
+	end
+	return nil
+end
+
+local function GetPromptWorldPos(prompt, fallbackPos)
+	if prompt and prompt.Parent then
+		if prompt.Parent:IsA("BasePart") then
+			return prompt.Parent.Position
+		elseif prompt.Parent:IsA("Attachment") then
+			return prompt.Parent.WorldPosition
+		else
+			local ancPart = prompt.Parent:FindFirstAncestorWhichIsA("BasePart")
+			if ancPart then return ancPart.Position end
+		end
+	end
+	return fallbackPos
+end
+
+local function FindPromptNearPos(pos, maxDist)
+	if not pos then return nil end
+	local limit = maxDist or 65
+	local robbery = Workspace:FindFirstChild("Robbery")
+	if not robbery then return nil end
+	local bestPrompt, bestD
+	for _, desc in ipairs(robbery:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local pPos = GetPromptWorldPos(desc, nil)
+			if pPos then
+				local d = (pPos - pos).Magnitude
+				if d <= limit and (not bestD or d < bestD) then
+					bestD = d
+					bestPrompt = desc
+				end
+			end
+		end
+	end
+	return bestPrompt
+end
+
+local function FindHeistPart(locId)
+	local robbery = Workspace:FindFirstChild("Robbery")
+	if not robbery then return nil end
+	local direct = robbery:FindFirstChild(locId)
+	if direct and direct:IsA("BasePart") then return direct end
+	for _, obj in ipairs(robbery:GetDescendants()) do
+		if obj:IsA("BasePart") and obj.Name == locId then return obj end
+	end
+	local idL = tostring(locId):lower()
+	for _, obj in ipairs(robbery:GetDescendants()) do
+		if obj:IsA("BasePart") and obj.Name ~= "Dropoffs" and FindPromptInPart(obj) then
+			local n = obj.Name:lower()
+			if n:find(idL, 1, true) or idL:find(n, 1, true) then return obj end
+		end
+	end
+	return nil
+end
+
+local function GetPrompt(part, fallbackPos)
+	if part then
+		local prompt = FindPromptInPart(part)
+		if prompt then return prompt end
+		for _, d in ipairs(part:GetDescendants()) do
+			if d:IsA("ProximityPrompt") then return d end
+		end
+	end
+	if fallbackPos then
+		return FindPromptNearPos(fallbackPos, 70)
+	end
+	return nil
+end
+
+local function FindStandSpot(part, prompt, fallbackPos)
+	local char = GetCharacter()
+	prompt = prompt or GetPrompt(part, fallbackPos)
+	local refPos = GetPromptWorldPos(prompt, (part and part.Position) or fallbackPos)
+	if not char or not refPos then return nil end
+	local maxD = (prompt and prompt.MaxActivationDistance) or 10
+	local range = math.clamp(maxD * 0.78, 2.5, math.max(2.5, maxD - 0.8))
+
+	local groundRP = RaycastParams.new()
+	groundRP.RespectCanCollide = true
+	groundRP.FilterDescendantsInstances = { char }
+
+	local losRP = RaycastParams.new()
+	losRP.RespectCanCollide = true
+	if part then
+		losRP.FilterDescendantsInstances = { char, part }
+	else
+		losRP.FilterDescendantsInstances = { char }
+	end
+
+	local probeY = refPos.Y + 1.2
+	local eye = refPos + Vector3.new(0, 1.2, 0)
+	local bestLOS, bestLOSScore, bestAny, bestAnyScore
+
+	for i = 0, 31 do
+		local ang = math.rad(i * 11.25)
+		local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+		for rr = 2.0, math.max(2.5, math.floor(range)) do
+			local probe = Vector3.new(refPos.X + dir.X * rr, probeY, refPos.Z + dir.Z * rr)
+			local g = Workspace:Raycast(probe, Vector3.new(0, -12, 0), groundRP)
+			if g and g.Material ~= Enum.Material.Water then
+				local dy = g.Position.Y - refPos.Y
+				if dy <= 1.2 and dy >= -6.5 then
+					local stand = Vector3.new(g.Position.X, g.Position.Y + CONFIG.GroundOffset, g.Position.Z)
+					local dist3D = (stand - refPos).Magnitude
+					if dist3D <= range then
+						local score = dist3D + math.abs(dy) * 2.0
+						if not bestAnyScore or score < bestAnyScore then
+							bestAnyScore = score
+							bestAny = stand
+						end
+						local blocked = Workspace:Raycast(eye, stand - eye, losRP)
+						if not blocked and (not bestLOSScore or score < bestLOSScore) then
+							bestLOSScore = score
+							bestLOS = stand
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if bestLOS then return bestLOS end
+	if bestAny then return bestAny end
+
+	local _, hrp = GetCharacter()
+	local toward = hrp and Flat(hrp.Position - refPos) or Vector3.new(1, 0, 0)
+	if toward.Magnitude < 0.2 then toward = Vector3.new(1, 0, 0) end
+	toward = toward.Unit
+	local fallbackDist = math.min(range, 3.0)
+	return Vector3.new(
+		refPos.X + toward.X * fallbackDist,
+		refPos.Y,
+		refPos.Z + toward.Z * fallbackDist
+	)
+end
+
+local function PlaceAtStand(part, stand, fallbackPos, prompt)
+	local refPos = GetPromptWorldPos(prompt, (part and part.Position) or fallbackPos)
+	if not (stand and refPos) then return false end
+	local _, hrp, hum = GetCharacter()
+	if not hrp then return false end
+	if hum and hum.SeatPart then
+		pcall(function() hum.Sit = false end)
+		task.wait(0.1)
+	end
+	hrp.CFrame = CFrame.lookAt(stand, Vector3.new(refPos.X, stand.Y, refPos.Z))
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end)
+	return true
+end
+
+-- ============================================================================
+-- TIM & JOB (Auto-open Teams GUI + Safe KeyEvent / firesignal / Activate)
+-- ============================================================================
+local function GetVirtualInputManager()
+	local ok, vim = pcall(function()
+		return game:GetService("VirtualInputManager")
+	end)
+	if ok and type(vim) == "userdata" then
+		return vim
+	end
+	return nil
+end
+
+local function EnsureCriminalMenuOpen()
+	local lp = Players.LocalPlayer
+	local pg = lp and lp:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+
+	local pGui = pg:FindFirstChild("PurchaseGUI")
+	if pGui and pGui:IsA("LayerCollector") then
+		pcall(function() pGui.Enabled = true end)
+	end
+
+	local teamsGui = pGui and pGui:FindFirstChild("Teams")
+	if teamsGui and teamsGui:IsA("GuiObject") then
+		pcall(function() teamsGui.Visible = true end)
+		local frame = teamsGui:FindFirstChild("Frame")
+		if frame and frame:IsA("GuiObject") then
+			pcall(function() frame.Visible = true end)
+		end
+	end
+
+	if not (teamsGui and teamsGui:IsA("GuiObject") and teamsGui.Visible) then
+		for _, desc in ipairs(pg:GetDescendants()) do
+			if desc:IsA("TextButton") or desc:IsA("ImageButton") then
+				local n = desc.Name:lower()
+				local txt = desc:IsA("TextButton") and tostring(desc.Text or ""):lower() or ""
+				if (n:find("team", 1, true) or n:find("job", 1, true) or txt:find("team", 1, true) or txt:find("job", 1, true))
+					and not n:find("close", 1, true) then
+					if type(firesignal) == "function" then
+						pcall(function()
+							if desc.MouseButton1Click then firesignal(desc.MouseButton1Click) end
+							if desc.Activated then firesignal(desc.Activated) end
+						end)
+					end
+					task.wait(0.2)
+					break
+				end
+			end
+		end
+		if teamsGui and teamsGui:IsA("GuiObject") then
+			pcall(function() teamsGui.Visible = true end)
+		end
+	end
+
+	return teamsGui
+end
+
+local function IsTeamCriminal()
+	local team = LocalPlayer.Team
+	if team and type(team.Name) == "string" then
+		local tLow = team.Name:lower()
+		if tLow:find("criminal", 1, true) or tLow:find("outlaw", 1, true) then
+			return true
+		end
+	end
+	local r = tostring(State.JobRole or ""):lower()
+	if r ~= "" and r ~= "-" and (r:find("criminal", 1, true) or r:find("outlaw", 1, true)) then
+		return true
+	end
+	return false
+end
+
+local function FindCriminalTriggerGui()
+	local teamsGui = EnsureCriminalMenuOpen()
+	if teamsGui and teamsGui:FindFirstChild("Frame") then
+		local frame = teamsGui.Frame:FindFirstChild(CONFIG.TeamName)
+		if frame then
+			local interact = frame:FindFirstChild("Interact")
+			if interact and interact:IsA("GuiButton") then
+				return interact
+			end
+			for _, desc in ipairs(frame:GetDescendants()) do
+				if desc:IsA("GuiButton") then
+					return desc
+				end
+			end
+		end
+	end
+
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+	for _, desc in ipairs(pg:GetDescendants()) do
+		if desc:IsA("TextButton") or desc:IsA("ImageButton") then
+			local n = desc.Name:lower()
+			local txt = desc:IsA("TextButton") and tostring(desc.Text or ""):lower() or ""
+			if (n == "criminal" or txt:find("criminal", 1, true)) and not n:find("close", 1, true) then
+				return desc
+			end
+		end
+	end
+	return nil
+end
+
+local function GetClickPoint(btn)
+	local ok, pos, size = pcall(function()
+		return btn.AbsolutePosition, btn.AbsoluteSize
+	end)
+	if not ok or typeof(pos) ~= "Vector2" or typeof(size) ~= "Vector2" then return nil end
+	if size.X < 2 or size.Y < 2 then return nil end
+
+	local vp = Vector2.new(1280, 720)
+	pcall(function()
+		local cam = Workspace.CurrentCamera
+		if cam and cam.ViewportSize.X > 0 and cam.ViewportSize.Y > 0 then
+			vp = cam.ViewportSize
+		end
+	end)
+
+	local cx = pos.X + size.X / 2
+	local cy = pos.Y + size.Y / 2
+	if cx < 2 or cy < 2 or cx > vp.X - 2 or cy > vp.Y - 2 then return nil end
+	return Vector2.new(cx, cy)
+end
+
+local function GetOwnScreenGuiSet()
+	local set = {}
+	local lp = Players.LocalPlayer
+	local pg = lp and lp:FindFirstChild("PlayerGui")
+	local parents = { pg, GUI_PARENT }
+	local okCore, core = pcall(function() return game:GetService("CoreGui") end)
+	if okCore and typeof(core) == "Instance" then
+		table.insert(parents, core)
+	end
+
+	for _, parentObj in ipairs(parents) do
+		if typeof(parentObj) == "Instance" then
+			for _, sg in ipairs(parentObj:GetChildren()) do
+				if sg:IsA("ScreenGui") and not set[sg] then
+					if sg.Name == OVERLAY_NAME or sg.Name == "CorsaMinButton" then
+						set[sg] = true
+					else
+						for _, desc in ipairs(sg:GetDescendants()) do
+							if desc:IsA("TextLabel") and desc.Text == "Corsa Hub" then
+								set[sg] = true
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return set
+end
+
+local function GuiObjectBlocksInput(obj)
+	if not obj or typeof(obj) ~= "Instance" then return false end
+	if obj:IsA("GuiButton") or obj:IsA("TextBox") or obj:IsA("ScrollingFrame") then
+		return true
+	end
+	local ok, active = pcall(function() return obj.Active end)
+	return ok and active == true
+end
+
+local function PointInsideGuiObject(obj, pt)
+	local ok, pos, size = pcall(function()
+		return obj.AbsolutePosition, obj.AbsoluteSize
+	end)
+	if not ok or typeof(pos) ~= "Vector2" or typeof(size) ~= "Vector2" then return false end
+	if size.X <= 0 or size.Y <= 0 then return false end
+	return pt.X >= pos.X and pt.X <= pos.X + size.X and pt.Y >= pos.Y and pt.Y <= pos.Y + size.Y
+end
+
+local function IsShownUpToScreenGui(obj, sg)
+	local node = obj
+	while node and node ~= sg do
+		if node:IsA("GuiObject") and node.Visible == false then return false end
+		node = node.Parent
+	end
+	return true
+end
+
+-- PlayerGui:GetGuiObjectsAtPosition tidak melihat ScreenGui di CoreGui, jadi
+-- GUI Corsa diperiksa manual lewat kotak AbsolutePosition/AbsoluteSize.
+local function GetOwnBlockingScreenGuis(pt, ownSet)
+	local result = {}
+	for sg in pairs(ownSet) do
+		if sg.Parent and sg.Enabled then
+			for _, desc in ipairs(sg:GetDescendants()) do
+				if desc:IsA("GuiObject") and desc.Visible and GuiObjectBlocksInput(desc)
+					and IsShownUpToScreenGui(desc, sg) and PointInsideGuiObject(desc, pt) then
+					table.insert(result, sg)
+					break
+				end
+			end
+		end
+	end
+	return result
+end
+
+local function ClassifyClickBlocker(pt, btn, ownSet)
+	local lp = Players.LocalPlayer
+	local pg = lp and lp:FindFirstChild("PlayerGui")
+	if not pg then return "none" end
+
+	local ok, objs = pcall(function()
+		return pg:GetGuiObjectsAtPosition(pt.X, pt.Y)
+	end)
+	if not ok or type(objs) ~= "table" then return "none" end
+
+	for _, obj in ipairs(objs) do
+		if obj == btn or obj:IsDescendantOf(btn) then
+			return "target", obj
+		end
+		local ownerSg = obj:FindFirstAncestorWhichIsA("ScreenGui")
+		local isOwn = ownerSg ~= nil and ownSet[ownerSg] == true
+		if GuiObjectBlocksInput(obj) then
+			if isOwn then
+				return "own", obj, ownerSg
+			end
+			return "foreign", obj, ownerSg
+		end
+	end
+	return "none"
+end
+
+-- Jalur utama: fokuskan tombol lewat GuiService lalu kirim Enter lewat
+-- VirtualInputManager. Tidak bergantung posisi mouse, jadi tidak bisa
+-- terhalang hub/overlay/notifikasi.
+local function TriggerGuiButtonKeyboard(btn)
+	if not btn or typeof(btn) ~= "Instance" then
+		return false, "Tombol tidak ditemukan"
+	end
+
+	local vim = GetVirtualInputManager()
+	if not vim or type(vim.SendKeyEvent) ~= "function" then
+		return false, "VirtualInputManager.SendKeyEvent tidak tersedia"
+	end
+
+	local enterKey = Enum and Enum.KeyCode and Enum.KeyCode.Return
+	if not enterKey then
+		return false, "KeyCode.Return tidak tersedia"
+	end
+
+	pcall(function()
+		if btn.Selectable == false then
+			btn.Selectable = true
+		end
+	end)
+
+	local prevSelected = nil
+	pcall(function()
+		prevSelected = GuiService.SelectedObject
+	end)
+
+	local targetName = nil
+	pcall(function()
+		if btn.Parent then
+			targetName = btn.Parent.Name
+		end
+	end)
+	if not targetName then
+		return false, "Nama tim tidak diketahui"
+	end
+
+	for _ = 1, 5 do
+		pcall(function()
+			if btn.Selectable == false then
+				btn.Selectable = true
+			end
+			GuiService.SelectedObject = btn
+		end)
+		task.wait(0.08)
+
+		local focused = false
+		pcall(function()
+			focused = (GuiService.SelectedObject == btn)
+		end)
+		if not focused then
+			-- Panel bisa saja baru disembunyikan/di-reset setelah switch
+			-- sebelumnya; beri jeda lalu coba fokuskan lagi.
+			task.wait(0.12)
+		else
+			local okDown = pcall(function()
+				vim:SendKeyEvent(true, enterKey, false, game)
+			end)
+			task.wait(0.06)
+			pcall(function()
+				vim:SendKeyEvent(false, enterKey, false, game)
+			end)
+			if not okDown then
+				break
+			end
+
+			local tWait = os.clock()
+			while os.clock() - tWait < 1.5 do
+				local team = LocalPlayer.Team
+				if team and type(team.Name) == "string" and team.Name:lower() == targetName:lower() then
+					pcall(function()
+						if GuiService.SelectedObject == btn then
+							GuiService.SelectedObject = prevSelected
+						end
+					end)
+					return true, "ok (keyboard)"
+				end
+				task.wait(0.1)
+			end
+		end
+	end
+
+	pcall(function()
+		if GuiService.SelectedObject == btn then
+			GuiService.SelectedObject = prevSelected
+		end
+	end)
+	return false, "Fokus keyboard gagal"
+end
+
+-- Fallback: klik virtual TIDAK menembus GUI, jadi hit-test dulu; kalau GUI
+-- Corsa sendiri yang menutup tombol, sembunyikan ScreenGui itu, klik, dan
+-- biarkan tersembunyi sampai tim berganti.
+local function TriggerGuiButtonSafe(btn)
+	if not btn or typeof(btn) ~= "Instance" then return false, "Tombol tidak ditemukan" end
+
+	local vim = GetVirtualInputManager()
+	if not vim then
+		return false, "VirtualInputManager tidak tersedia"
+	end
+
+	-- Tunggu panel Teams selesai animasi (posisi stabil 3 sampel).
+	local t0 = os.clock()
+	local pt = GetClickPoint(btn)
+	local lastX, lastY, stable = nil, nil, 0
+	while os.clock() - t0 < 2.0 do
+		local cur = GetClickPoint(btn)
+		if cur then
+			pt = cur
+			if lastX and math.abs(cur.X - lastX) < 0.5 and math.abs(cur.Y - lastY) < 0.5 then
+				stable = stable + 1
+			else
+				stable = 0
+			end
+			lastX, lastY = cur.X, cur.Y
+			if stable >= 3 then break end
+		end
+		task.wait(0.05)
+	end
+	if not pt then return false, "Tombol belum tampil" end
+
+	local ownSet = GetOwnScreenGuiSet()
+	local hidden = {}
+	local function restoreOwnGuis()
+		for sg, prev in pairs(hidden) do
+			if sg and sg.Parent then
+				pcall(function() sg.Enabled = prev end)
+			end
+		end
+		hidden = {}
+	end
+
+	local clicked = false
+	local reason = "Hit-test tidak menemukan tombol"
+	for _ = 1, 6 do
+		local ownBlockers = GetOwnBlockingScreenGuis(pt, ownSet)
+		if #ownBlockers > 0 then
+			for _, sg in ipairs(ownBlockers) do
+				if hidden[sg] == nil then hidden[sg] = sg.Enabled end
+				pcall(function() sg.Enabled = false end)
+			end
+			reason = "GUI Corsa menutup tombol - disembunyikan sementara"
+			task.wait(0.05)
+		else
+			local kind, obj, ownerSg = ClassifyClickBlocker(pt, btn, ownSet)
+			if kind == "target" then
+				local okDown = pcall(function()
+					vim:SendMouseButtonEvent(pt.X, pt.Y, 0, true, game, 1)
+				end)
+				task.wait(0.09)
+				local okUp = pcall(function()
+					vim:SendMouseButtonEvent(pt.X, pt.Y, 0, false, game, 1)
+				end)
+				clicked = okDown and okUp
+				reason = clicked and "ok" or "VirtualInputManager gagal"
+				break
+			elseif kind == "own" and ownerSg then
+				if hidden[ownerSg] == nil then hidden[ownerSg] = ownerSg.Enabled end
+				pcall(function() ownerSg.Enabled = false end)
+				reason = "GUI Corsa menutup tombol - disembunyikan sementara"
+				task.wait(0.05)
+			elseif kind == "foreign" then
+				reason = "Terhalang GUI lain: " .. tostring(obj and obj:GetFullName() or "?")
+				break
+			else
+				task.wait(0.05)
+			end
+		end
+	end
+
+	-- Jangan langsung tampilkan lagi: handler tim game bisa mengecek posisi
+	-- mouse setelah klik. Tahan GUI tetap tersembunyi sampai tim berganti.
+	if clicked then
+		local targetName = nil
+		pcall(function()
+			if btn.Parent then targetName = btn.Parent.Name end
+		end)
+		local tWait = os.clock()
+		while os.clock() - tWait < 3.0 do
+			local team = LocalPlayer.Team
+			if targetName and team and type(team.Name) == "string" and team.Name:lower() == targetName:lower() then
+				break
+			end
+			task.wait(0.1)
+		end
+	end
+
+	restoreOwnGuis()
+	return clicked, reason
+end
+
+local function JoinCriminalTeam()
+	SyncJobAndRobberyStatus()
+	if IsTeamCriminal() then
+		State.ValidationFlags.teamVerified = true
+		State.ValidationFlags.jobValidated = true
+		State.TeamJoinAttempts = 0
+		return true
+	end
+
+	State.ValidationFlags.teamVerified = false
+	State.ValidationFlags.jobValidated = false
+	State.TeamJoinAttempts = State.TeamJoinAttempts + 1
+
+	local btn = FindCriminalTriggerGui()
+	if btn then
+		local clicked, reason = TriggerGuiButtonKeyboard(btn)
+		if not clicked then
+			clicked, reason = TriggerGuiButtonSafe(btn)
+		end
+		if clicked then
+			local start = os.clock()
+			while os.clock() - start < 3.0 do
+				task.wait(0.15)
+				SyncJobAndRobberyStatus()
+				if IsTeamCriminal() then
+					State.ValidationFlags.teamVerified = true
+					State.ValidationFlags.jobValidated = true
+					State.TeamJoinAttempts = 0
+					return true
+				end
+			end
+			return false, "Klik tim Criminal terkirim tetapi tim belum berubah"
+		end
+		return false, "Klik tim Criminal gagal: " .. tostring(reason)
+	end
+
+	-- Panel Teams/Criminal tidak ada di PlayerGui: jangan teleport ke heist.
+	return false, "Selector Criminal job gagal - pilih job Criminal manual terlebih dahulu"
+end
+
+-- ============================================================================
+-- DAFTAR HEIST + PILIH TARGET + COOLDOWN SINKRON
+-- ============================================================================
+local function DiscoverHeistLocations()
+	local rem = GetRemotes()
+	local rui = rem and rem.RobberyUI
+	if rui and rui:IsA("RemoteEvent") then
+		if next(State.HeistLocations) == nil then
+			pcall(function() rui:FireServer({ type = "RequestHeistLocations" }) end)
+			local t0 = os.clock()
+			-- Hanya tunggu kalau list kosong (pertama kali); kalau sudah ada isi
+			-- langsung pakai data lama supaya tidak diam.
+			while os.clock() - t0 < 1.0 and next(State.HeistLocations) == nil do
+				task.wait(0.1)
+			end
+		end
+	end
+
+	for id, loc in pairs(State.HeistLocations) do
+		local fallback
+		for _, t in ipairs(TARGETS) do
+			if t.id == id then fallback = t; break end
+		end
+		local entry = DynamicTargets[id]
+		if not entry then
+			entry = {
+				id = id,
+				name = loc.name or (fallback and fallback.name) or id,
+				cashEst = fallback and fallback.cashEst or 5000,
+				priority = fallback and fallback.priority or 50,
+				hasPrompt = true,
+			}
+			DynamicTargets[id] = entry
+		end
+		if loc.pos then
+			entry.pos = ToVector3(loc.pos) or entry.pos or (fallback and fallback.pos)
+		end
+		entry.name = loc.name or entry.name
+		entry.readyAt = tonumber(loc.readyAt) or 0
+		entry.active = loc.active == true
+	end
+
+	local robbery = Workspace:FindFirstChild("Robbery")
+	if robbery then
+		for _, obj in ipairs(robbery:GetDescendants()) do
+			if obj:IsA("BasePart") then
+				local prompt = FindPromptInPart(obj)
+				if prompt and obj.Name ~= "Dropoffs" then
+					local id = obj.Name
+					local entry = DynamicTargets[id]
+					if entry then
+						entry.pos = GetPromptWorldPos(prompt, obj.Position)
+						entry.hasPrompt = true
+					else
+						local fallback
+						for _, t in ipairs(TARGETS) do
+							if t.id == id then fallback = t; break end
+						end
+						if fallback then
+							DynamicTargets[id] = {
+								id = id,
+								name = fallback.name,
+								pos = GetPromptWorldPos(prompt, obj.Position),
+								cashEst = fallback.cashEst,
+								priority = fallback.priority,
+								hasPrompt = true,
+								readyAt = 0,
+								active = false,
+							}
+						end
+					end
+				end
+			end
+		end
+	end
+	return true
+end
+
+local function IsTargetReady(loc, nowSrv, nowClock)
+	if not (loc and loc.hasPrompt and loc.pos and not loc.active) then
+		return false
+	end
+	local srvReady = tonumber(loc.readyAt) or 0
+	if srvReady > nowSrv then
+		return false
+	end
+	local localCd = State.LocationCooldowns[loc.id]
+	if localCd and nowClock < localCd then
+		if srvReady > 0 and srvReady <= nowSrv then
+			State.LocationCooldowns[loc.id] = nil
+		else
+			return false
+		end
+	end
+	return true
+end
+
+local function SelectBestTarget(excludeId)
+	if next(DynamicTargets) == nil then
+		DiscoverHeistLocations()
+	end
+	local nowSrv = Workspace:GetServerTimeNow()
+	local nowClock = os.clock()
+	local _, hrp = GetCharacter()
+	local origin = hrp and hrp.Position or nil
+	local candidates = {}
+
+	for _, loc in pairs(DynamicTargets) do
+		if IsTargetReady(loc, nowSrv, nowClock) then
+			table.insert(candidates, loc)
+		end
+	end
+
+	if #candidates == 0 then
+		for _, target in ipairs(TARGETS) do
+			local entry = DynamicTargets[target.id]
+			if not entry then
+				entry = {
+					id = target.id,
+					name = target.name,
+					pos = target.pos,
+					cashEst = target.cashEst,
+					priority = target.priority,
+					hasPrompt = true,
+					readyAt = 0,
+					active = false,
+				}
+				DynamicTargets[target.id] = entry
+			end
+			if IsTargetReady(entry, nowSrv, nowClock) then
+				table.insert(candidates, entry)
+			end
+		end
+	end
+
+	local filtered = {}
+	for _, loc in ipairs(candidates) do
+		if (loc.cashEst or 0) >= CONFIG.MinCashEst and loc.pos then
+			table.insert(filtered, loc)
+		end
+	end
+
+	-- Jangan ulang store yang baru saja dirobi selama ada alternatif siap.
+	local fresh = {}
+	for _, loc in ipairs(filtered) do
+		if loc.id ~= excludeId then table.insert(fresh, loc) end
+	end
+	local pool = (#fresh > 0) and fresh or filtered
+	if #pool == 0 then return nil end
+
+	-- Skor = estimasi kas per detik tempuh, jadi setelah jual loot langsung
+	-- ambil heist tier rendah/manapun yang masih ready, bukan diam menunggu
+	-- heist tier tinggi selesai cooldown.
+	local speed = math.max(1, CONFIG.TravelSpeed or 800)
+	local best, bestScore
+	for _, loc in ipairs(pool) do
+		local cash = loc.cashEst or 5000
+		local dist = 0
+		if origin and loc.pos then
+			dist = (Vector3.new(loc.pos.X, 0, loc.pos.Z) - Vector3.new(origin.X, 0, origin.Z)).Magnitude
+		end
+		local travelSecs = math.max(1, dist / speed)
+		local score = cash / travelSecs
+		-- Target prioritas tetap sedikit diutamakan kalau skor setara.
+		score = score + (5 - (loc.priority or 5))
+		if not bestScore or score > bestScore then
+			best, bestScore = loc, score
+		end
+	end
+	return best
+end
+
+local function NextReadyWait()
+	local nowSrv = Workspace:GetServerTimeNow()
+	local nowClock = os.clock()
+	local earliest = nil
+	for _, loc in pairs(DynamicTargets) do
+		if loc.hasPrompt and loc.pos and not loc.active then
+			local srvDiff = math.max(0, (tonumber(loc.readyAt) or 0) - nowSrv)
+			local localDiff = math.max(0, (State.LocationCooldowns[loc.id] or 0) - nowClock)
+			local d = (srvDiff > 0) and srvDiff or localDiff
+			if d > 0 then
+				earliest = earliest and math.min(earliest, d) or d
+			end
+		end
+	end
+	for id, cdEnd in pairs(State.LocationCooldowns) do
+		if cdEnd > nowClock then
+			local loc = DynamicTargets[id]
+			local srvReady = loc and (tonumber(loc.readyAt) or 0) or 0
+			if not (srvReady > 0 and srvReady <= nowSrv) then
+				local d = math.max(0, cdEnd - nowClock)
+				earliest = earliest and math.min(earliest, d) or d
+			end
+		end
+	end
+	return earliest
+end
+
+-- Tunggu target reaktif: bangun segera begitu ada heist ready (termasuk tier
+-- rendah), bukan tidur blok sampai target tier tinggi selesai cooldown.
+local function WaitForAnyTarget(gen, excludeId)
+	local t0 = os.clock()
+	while IsRunActive(gen) and not State.Draining do
+		local nxt = SelectBestTarget(excludeId)
+		if nxt then return nxt end
+		local ready = NextReadyWait()
+		local waitSecs = ready and math.ceil(math.max(0, ready)) or 1
+		State.CooldownLeft = waitSecs
+		SetPhase(
+			PHASE.IDLE,
+			"MenungguTarget",
+			waitSecs > 0 and ("Menunggu heist berikutnya siap dalam " .. waitSecs .. "d") or "Menunggu heist berikutnya siap..."
+		)
+		task.wait(0.25)
+		if os.clock() - t0 > 900 then return nil end
+	end
+	return nil
+end
+
+-- ============================================================================
+-- NAVIGASI JALAN RAYA + VALIDASI ANTI-TERSANGKUT
+-- ============================================================================
+local function ComputeSegment(a, b)
+	local path = PathfindingService:CreatePath({
+		AgentRadius = CONFIG.AgentRadius,
+		AgentHeight = CONFIG.AgentHeight,
+		AgentCanJump = true,
+		WaypointSpacing = 6,
+	})
+	local ok = pcall(function() path:ComputeAsync(a, b) end)
+	if ok and path.Status == Enum.PathStatus.Success then
+		return path:GetWaypoints()
+	end
+	return nil
+end
+
+local function FindNavStart(from, toward, deadline)
+	local dir = Flat(toward - from)
+	if dir.Magnitude < 0.1 then dir = Vector3.new(1, 0, 0) end
+	dir = dir.Unit
+	if ComputeSegment(from, from + dir * 40) then return from end
+	for _, radius in ipairs({ 6, 12, 20, 32 }) do
+		for i = 0, 5 do
+			if deadline and os.clock() > deadline then return nil end
+			local ang = math.rad(i * 60)
+			local d = Vector3.new(math.cos(ang), 0, math.sin(ang))
+			local cand = Vector3.new(from.X + d.X * radius, from.Y, from.Z + d.Z * radius)
+			if ComputeSegment(cand, cand + dir * 40) then
+				return cand
+			end
+		end
+	end
+	return nil
+end
+
+local function BuildRoadPath(from, to)
+	if typeof(from) ~= "Vector3" or typeof(to) ~= "Vector3" then
+		return nil, "Koordinat tidak valid"
+	end
+	if from.X ~= from.X or from.Y ~= from.Y or to.X ~= to.X or to.Y ~= to.Y then
+		return nil, "Koordinat tidak valid"
+	end
+
+	-- Pathfinding di map ini bisa 200-4500 ms per panggilan. Tanpa batas waktu,
+	-- pencarian rute bisa menggantung menit-menitan saat dropoff.
+	local deadline = os.clock() + (CONFIG.PathTimeBudget or 7)
+
+	local function directPath()
+		local direct = { to }
+		direct.direct = true
+		return direct
+	end
+
+	local startPt = FindNavStart(from, to, deadline)
+	if not startPt then
+		return directPath()
+	end
+
+	local points = {}
+	local cur = startPt
+	local guard = 0
+	local lengths = { CONFIG.PathChunk, 900, 450, 220, 110 }
+	local angles = { 0, 18, -18, 36, -36, 55, -55, 75, -75 }
+	while (Flat(to) - Flat(cur)).Magnitude > 50 and guard < 64 do
+		guard = guard + 1
+		if os.clock() > deadline then
+			table.insert(points, to)
+			points.budget = true
+			return points
+		end
+		local remaining = Flat(to) - Flat(cur)
+		local dist = remaining.Magnitude
+		local baseDir = remaining.Unit
+		local wps
+		for _, ang in ipairs(angles) do
+			local ca, sa = math.cos(math.rad(ang)), math.sin(math.rad(ang))
+			local dir = Vector3.new(baseDir.X * ca - baseDir.Z * sa, 0, baseDir.X * sa + baseDir.Z * ca)
+			for _, len in ipairs(lengths) do
+				local step = math.min(len, dist)
+				local t = Flat(cur) + dir * step
+				local target = Vector3.new(t.X, to.Y, t.Z)
+				local w = ComputeSegment(cur, target)
+				if w then
+					wps = w
+					break
+				end
+				if os.clock() > deadline then break end
+			end
+			if wps or os.clock() > deadline then break end
+		end
+		if not wps then
+			-- Tidak ada potongan jalan yang valid: langsung ke tujuan.
+			table.insert(points, to)
+			points.budget = true
+			return points
+		end
+		for i = 2, #wps do
+			table.insert(points, wps[i].Position)
+		end
+		cur = wps[#wps].Position
+	end
+	table.insert(points, to)
+	return points
+end
+
+local function GlideAlong(path, speed, goal)
+	speed = speed or CONFIG.TravelSpeed
+	local char, hrp, hum = GetCharacter()
+	if not hrp then return false, "Karakter belum siap" end
+	if hum and hum.SeatPart then
+		pcall(function() hum.Sit = false end)
+		task.wait(0.15)
+	end
+	local rp = RaycastParams.new()
+	rp.RespectCanCollide = true
+	rp.FilterDescendantsInstances = { char }
+
+	local goalPos = goal or path[#path]
+	local startPos = hrp.Position
+	local totalFlat = math.max(1, (Flat(goalPos) - Flat(startPos)).Magnitude)
+	-- Batas waktu perjalanan: cegah glide tanpa akhir kalau rute/jalan aneh.
+	local travelCap = math.clamp(totalFlat / math.max(1, speed) * 4 + 15, 15, 180)
+	local deadline = os.clock() + travelCap
+	State.TravelProgress = 0
+	State.TravelDistance = 0
+	State.TravelRemaining = totalFlat
+
+	local idx = 1
+	local cur = hrp.Position
+	local moved = 0
+	local stuck = 0
+	local reroutes = 0
+	local aborted = false
+	local stepCap = math.max(CONFIG.MaxStepPerFrame, speed * 0.08)
+
+	while idx <= #path do
+		if State.StopRequested or State.Panic or CORSA_UNLOADED then
+			aborted = true
+			break
+		end
+		if os.clock() > deadline then
+			aborted = true
+			break
+		end
+		local dt = task.wait()
+		local cNow, hNow, humNow = GetCharacter()
+		if not hNow then
+			aborted = true
+			break
+		end
+		if humNow and humNow.SeatPart then
+			pcall(function() humNow.Sit = false end)
+		end
+		rp.FilterDescendantsInstances = { cNow }
+
+		local budget = math.min(stepCap, speed * math.max(dt, 0.006) * (1 + (math.random() * 0.16 - 0.08)))
+		local before = cur
+		local inner = 0
+		while budget > 0.2 and idx <= #path and inner < 40 do
+			inner = inner + 1
+			local wp = path[idx]
+			local to = Flat(wp) - Flat(cur)
+			local d = to.Magnitude
+			if d ~= d then
+				idx = idx + 1
+			elseif d < 0.6 then
+				idx = idx + 1
+			else
+				local dir = to.Unit
+				local step = math.min(budget, d)
+				local nx = cur.X + dir.X * step
+				local nz = cur.Z + dir.Z * step
+				local gy
+				local hit = Workspace:Raycast(Vector3.new(nx, wp.Y + 6, nz), Vector3.new(0, -24, 0), rp)
+				if hit and math.abs(hit.Position.Y - wp.Y) < 8 then
+					gy = hit.Position.Y + CONFIG.GroundOffset
+				else
+					gy = wp.Y + CONFIG.GroundOffset
+				end
+				local y = cur.Y + math.clamp(gy - cur.Y, -6, 6)
+				hNow.CFrame = CFrame.lookAt(Vector3.new(nx, y, nz), Vector3.new(nx + dir.X, y, nz + dir.Z))
+				pcall(function()
+					hNow.AssemblyLinearVelocity = Vector3.zero
+					hNow.AssemblyAngularVelocity = Vector3.zero
+				end)
+				cur = Vector3.new(nx, y, nz)
+				moved = moved + step
+				budget = budget - step
+			end
+		end
+
+		local remDist = (Flat(goalPos) - Flat(cur)).Magnitude
+		State.TravelDistance = moved
+		State.TravelRemaining = remDist
+		State.TravelProgress = math.clamp(1 - remDist / totalFlat, 0, 1)
+
+		if (cur - before).Magnitude < 0.5 then
+			stuck = stuck + dt
+		else
+			stuck = 0
+		end
+
+		if stuck > 0.8 and stuck <= 1.6 then
+			local wp = path[idx] or goalPos
+			local nudgeY = math.max(cur.Y + 2.5, wp.Y + CONFIG.GroundOffset)
+			hNow.CFrame = CFrame.new(cur.X, nudgeY, cur.Z)
+			cur = Vector3.new(cur.X, nudgeY, cur.Z)
+		elseif stuck > 1.6 then
+			stuck = 0
+			if path.direct then
+				aborted = true
+				break
+			end
+			reroutes = reroutes + 1
+			if reroutes > 5 then
+				aborted = true
+				break
+			end
+			local fresh = BuildRoadPath(cur, goalPos)
+			if fresh then
+				path = fresh
+				idx = 1
+			else
+				aborted = true
+				break
+			end
+		end
+	end
+
+	if aborted then
+		return false, "Karakter terhenti saat menuju tujuan"
+	end
+	State.TravelRemaining = 0
+	if State.TravelProgress >= 0.99 then State.TravelProgress = 1 end
+	return true, moved
+end
+
+local function TravelTo(targetPos, label)
+	local _, hrp = GetCharacter()
+	if not hrp then return false, "Karakter belum siap" end
+	State.TravelGoal = label or "Dropoff"
+	local path, err = BuildRoadPath(hrp.Position, targetPos)
+	if not path then return false, err or "Rute tidak tersedia" end
+	local ok, moved = GlideAlong(path, nil, targetPos)
+	if not ok then return false, moved end
+	State.TravelProgress = 1
+	local _, hrp2 = GetCharacter()
+	if hrp2 then
+		local remain = (Flat(hrp2.Position) - Flat(targetPos)).Magnitude
+		if remain > 65 then
+			return false, "Berhenti " .. FormatDistance(remain) .. " dari tujuan"
+		end
+	end
+	return true, moved
+end
+
+-- ============================================================================
+-- LISTENER SERVER & NORMALISASI STATUS (tanpa raw log di UI)
+-- ============================================================================
+local SaveCycleCache
+local ClearCycleCache
+local ToggleApply
+
+local RobberyListenersInstalled = false
+local function InstallRobberyListeners()
+	if RobberyListenersInstalled then return end
+	local rem = GetRemotes()
+	if not rem or not rem.RobberyUI then return end
+	RobberyListenersInstalled = true
+
+	rem.RobberyUI.OnClientEvent:Connect(function(payload)
+		if type(payload) ~= "table" or State.Panic then return end
+		local pType = tostring(payload.type or ""):lower()
+		if payload.robberyUnlocked ~= nil then
+			State.RobberyLocked = (payload.robberyUnlocked == false)
+		end
+		local ulSec = tonumber(payload.unlockIn or payload.robberyCooldown)
+		if ulSec and ulSec > 0 then
+			State.RobberyLocked = true
+			State.RobberyUnlockEnd = Workspace:GetServerTimeNow() + ulSec
+		end
+
+		if pType == "snapshot" then
+			if payload.heistActive ~= nil then State.HeistActive = payload.heistActive == true end
+			if payload.dropoffActive ~= nil then State.DropoffActive = payload.dropoffActive == true end
+			if payload.lootSecured ~= nil then State.LootSecuredSeen = payload.lootSecured == true end
+			local endTs = NormalizeDeadline(payload.heistEndsAt or payload.endsAt or payload.endTime, payload.heistDuration or payload.timeLeft)
+			if endTs > 0 then State.HeistEndTime = endTs end
+			local expTs = NormalizeDeadline(payload.dropoffExpiresAt or payload.expiresAt or payload.expireTime, payload.dropoffDuration)
+			if expTs > 0 then State.DropoffExpireTime = expTs end
+			local snapPos = ToVector3(payload.dropoffPos or payload.pos or payload.position)
+			if snapPos then
+				State.CurrentDropoffPos = snapPos
+				State.DropoffActive = true
+			end
+			if type(payload.dropoffName) == "string" and #payload.dropoffName > 0 then
+				local mappedPos, cleanName = LookupDropoffPos(payload.dropoffName)
+				State.CurrentDropoffName = cleanName
+				if mappedPos and not State.CurrentDropoffPos then
+					State.CurrentDropoffPos = mappedPos
+					State.DropoffActive = true
+				end
+			end
+		elseif pType == "heiststart" or pType == "heistupdate" then
+			if pType == "heiststart" then
+				State.HeistActive = true
+				State.HeistStartedSeen = true
+				State.ValidationFlags.heistStarted = true
+			elseif payload.heistActive ~= nil then
+				State.HeistActive = payload.heistActive == true
+			end
+			local endTs = NormalizeDeadline(payload.heistEndsAt or payload.endsAt or payload.endTime, payload.heistDuration or payload.timeLeft)
+			if endTs > 0 then State.HeistEndTime = endTs end
+		elseif pType == "heistend" or pType == "lootsecured" then
+			State.HeistActive = false
+			if pType == "lootsecured" or payload.lootSecured == true then
+				State.LootSecuredSeen = true
+			end
+		elseif pType == "cashout" or pType == "earned" then
+			State.ValidationFlags.cashoutCompleted = true
+		end
+	end)
+
+	if rem.RobberyHeistLocations then
+		rem.RobberyHeistLocations.OnClientEvent:Connect(function(payload)
+			if type(payload) ~= "table" or type(payload.list) ~= "table" or State.Panic then return end
+			State.HeistLocations = {}
+			for _, loc in ipairs(payload.list) do
+				if type(loc) == "table" and loc.id then
+					State.HeistLocations[loc.id] = loc
+				end
+			end
+		end)
+	end
+
+	if rem.RobberyDropoff then
+		rem.RobberyDropoff.OnClientEvent:Connect(function(payload)
+			if type(payload) ~= "table" or State.Panic then return end
+			State.DropoffActive = payload.active == true
+			if payload.active then
+				State.DropoffPayload = payload
+				local pos = ToVector3(payload.pos or payload.position or payload.cframe)
+				local matchedPos, cleanName = LookupDropoffPos(payload.name or payload.dropoffName or "")
+				if cleanName and #cleanName > 0 then
+					State.CurrentDropoffName = cleanName
+				end
+				State.CurrentDropoffPos = pos or matchedPos or State.CurrentDropoffPos
+				local expTs = NormalizeDeadline(payload.expiresAt or payload.expireTime, payload.duration or payload.timeLeft)
+				if expTs > 0 then State.DropoffExpireTime = expTs end
+			end
+		end)
+	end
+
+	if rem.NotifyEvent then
+		rem.NotifyEvent.OnClientEvent:Connect(function(title, text)
+			if State.Panic then return end
+			local combined = tostring(title or "") .. " " .. tostring(text or "")
+			local lower = combined:lower()
+			if lower:find("unlock in", 1, true) then
+				local secs = ParseUnlockSeconds(lower)
+				if secs and secs > 0 then
+					State.RobberyLocked = true
+					State.RobberyUnlockEnd = Workspace:GetServerTimeNow() + secs
+					State.ServerHint = "Robbery terkunci (" .. secs .. "d)"
+				end
+			elseif lower:find("heist started", 1, true) then
+				State.HeistActive = true
+				State.HeistStartedSeen = true
+				State.ValidationFlags.heistStarted = true
+				State.ServerHint = "Perampokan dimulai"
+			elseif lower:find("loot secured", 1, true) or lower:find("heist complete", 1, true) or lower:find("robbery complete", 1, true) then
+				State.HeistActive = false
+				State.LootSecuredSeen = true
+				State.ServerHint = "Loot diamankan, siap menuju dropoff"
+			elseif lower:find("loot sold", 1, true) then
+				State.ValidationFlags.cashoutCompleted = true
+				State.ServerHint = "Loot berhasil dijual"
+			elseif lower:find("expired", 1, true) then
+				State.HeistActive = false
+				State.ServerHint = "Waktu target berakhir"
+			elseif lower:find("drop-off", 1, true) or lower:find("dropoff", 1, true) or lower:find("drop off", 1, true) then
+				local nm = combined:match("Drop%-off:%s*([^\n|]+)") or combined:match("dropoff:%s*([^\n|]+)") or combined:match("Drop off:%s*([^\n|]+)")
+				if nm and #nm > 0 then
+					local matchedPos, cleanName = LookupDropoffPos(nm)
+					State.CurrentDropoffName = cleanName
+					if matchedPos then
+						State.CurrentDropoffPos = matchedPos
+						State.DropoffActive = true
+					end
+					State.ServerHint = "Titik dropoff: " .. cleanName
+				end
+			end
+		end)
+	end
+end
+InstallRobberyListeners()
+
+-- ============================================================================
+-- HEIST: TELEPORT KE PROMPT AKURAT + PICU PROMPT + PANTAU
+-- ============================================================================
+local function TeleportToHeist(target)
+	local _, hrp, hum = GetCharacter()
+	if not hrp then return false, "Karakter belum siap" end
+	if hum and hum.SeatPart then
+		pcall(function() hum.Sit = false end)
+		task.wait(0.1)
+	end
+
+	local part = FindHeistPart(target.id)
+	local prompt = GetPrompt(part, ToVector3(target.pos))
+	local anchorPos = GetPromptWorldPos(prompt, (part and part.Position) or ToVector3(target.pos))
+	if not anchorPos then return false, "Koordinat target tidak valid" end
+
+	-- Langsung berdiri di titik prompt (bukan diam menunggu stream area).
+	local stand = FindStandSpot(part, prompt, anchorPos)
+	if stand then
+		PlaceAtStand(part, stand, anchorPos, prompt)
+	else
+		hrp.CFrame = CFrame.new(anchorPos + Vector3.new(0, 4, 0))
+		pcall(function()
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end)
+	end
+	task.wait(0.15)
+
+	local _, hrpNow = GetCharacter()
+	if not hrpNow then return false, "Karakter hilang saat cek posisi" end
+
+	-- Kalau prompt baru muncul setelah area termuat, cari ulang sekali saja.
+	if not part and not prompt then
+		local t0 = os.clock()
+		while os.clock() - t0 < 2 do
+			part = FindHeistPart(target.id)
+			prompt = GetPrompt(part, anchorPos)
+			if prompt then
+				anchorPos = GetPromptWorldPos(prompt, (part and part.Position) or anchorPos)
+				local stand2 = FindStandSpot(part, prompt, anchorPos)
+				if stand2 then PlaceAtStand(part, stand2, anchorPos, prompt) end
+				break
+			end
+			task.wait(0.2)
+		end
+		if not part and not prompt then return false, "Area target belum termuat" end
+	end
+
+	local maxD = (prompt and prompt.MaxActivationDistance) or 10
+	local dist = (hrpNow.Position - anchorPos).Magnitude
+	local attempts = 0
+	while dist > maxD * 0.9 and attempts < 2 do
+		attempts = attempts + 1
+		local stand2 = FindStandSpot(part, prompt, anchorPos)
+		if not stand2 then break end
+		PlaceAtStand(part, stand2, anchorPos, prompt)
+		task.wait(0.15)
+		_, hrpNow = GetCharacter()
+		if not hrpNow then return false, "Karakter hilang saat koreksi posisi" end
+		dist = (hrpNow.Position - anchorPos).Magnitude
+	end
+	if dist > maxD + 4 then
+		return false, "Jarak berdiri di luar jangkauan (" .. math.floor(dist) .. " studs)"
+	end
+	return true
+end
+
+local function TriggerAndMonitorHeist(locId)
+	local unlocked, leftSec = SyncJobAndRobberyStatus(true)
+	if not unlocked then
+		return false, "Robbery terkunci (" .. math.max(1, leftSec) .. "d)"
+	end
+
+	local targetEntry = DynamicTargets[locId]
+	local refPos = targetEntry and ToVector3(targetEntry.pos) or nil
+	local part = FindHeistPart(locId)
+	local prompt = GetPrompt(part, refPos)
+	if not prompt then return false, "Interaksi target belum tersedia" end
+
+	State.HeistActive = false
+	State.HeistStartedSeen = false
+	State.LootSecuredSeen = false
+	State.HeistEndTime = 0
+	State.DropoffActive = false
+	State.DropoffPayload = nil
+	State.CurrentDropoffName = nil
+	State.CurrentDropoffPos = nil
+	State.DropoffExpireTime = 0
+	State.ValidationFlags.promptTriggered = false
+
+	local promptConn = prompt.Triggered:Connect(function()
+		State.ValidationFlags.promptTriggered = true
+	end)
+
+	-- Dengarkan balasan server saat memulai: ini satu-satunya cara validasi jadwal
+	-- tiap store (cooldown / sudah dirob orang lain) selain readyAt daftar lokasi.
+	local rem = GetRemotes()
+	local notes = {}
+	local noteConn
+	if rem and rem.NotifyEvent then
+		noteConn = rem.NotifyEvent.OnClientEvent:Connect(function(title, text)
+			table.insert(notes, (tostring(title or "") .. " " .. tostring(text or "")):lower())
+		end)
+	end
+
+	local function noteText()
+		return table.concat(notes, " || ")
+	end
+	local function noteCdSecs()
+		local t = noteText()
+		local v = t:match("cooldown%s+%d+") or t:match("unlock in%s+%d+") or t:match("(%d+)%s*second")
+		return tonumber(v) or 0
+	end
+
+	local function firePrompt()
+		if type(fireproximityprompt) == "function" then
+			pcall(function() fireproximityprompt(prompt) end)
+		else
+			pcall(function()
+				prompt:InputHoldBegin()
+				task.wait(prompt.HoldDuration + 0.35)
+				prompt:InputHoldEnd()
+			end)
+		end
+	end
+
+	local startedNow = false
+	local t0 = os.clock()
+	local fires = 0
+	while os.clock() - t0 < 6.5 do
+		if State.StopRequested or State.Panic then break end
+		firePrompt()
+		fires = fires + 1
+
+		-- Poll halus (0,12s) sampai heist benar-benar mulai.
+		local waitT0 = os.clock()
+		while os.clock() - waitT0 < 1.2 do
+			if State.HeistStartedSeen or State.HeistActive or State.LootSecuredSeen then
+				startedNow = true
+				break
+			end
+			if State.StopRequested or State.Panic then break end
+			local cd = noteCdSecs()
+			if cd > 0 then
+				if promptConn then promptConn:Disconnect() end
+				if noteConn then noteConn:Disconnect() end
+				-- Cooldown nyata dari server untuk store ini: jangan dipaksa.
+				local entry = DynamicTargets[locId]
+				if entry then
+					entry.readyAt = Workspace:GetServerTimeNow() + cd
+				else
+					State.LocationCooldowns[locId] = os.clock() + math.min(30, cd + 2)
+				end
+				return false, "Store masih cooldown " .. cd .. "d (dari server)"
+			end
+			task.wait(0.12)
+		end
+		if startedNow or State.StopRequested or State.Panic then break end
+	end
+
+	if promptConn then promptConn:Disconnect() end
+	if noteConn then noteConn:Disconnect() end
+	if State.StopRequested or State.Panic then return false, "Dihentikan saat memulai rob" end
+
+	-- Rob belum mulai: cek pemicu global sekali lagi (bukan tiap 0,2s).
+	local unlockedNow, leftNow = SyncJobAndRobberyStatus(true)
+	if not unlockedNow then
+		State.LocationCooldowns[locId] = os.clock() + math.min(30, math.max(3, leftNow))
+		return false, "Robbery terkunci (" .. math.max(1, leftNow) .. "d)"
+	end
+	if not startedNow then
+		State.LocationCooldowns[locId] = os.clock() + CONFIG.FailedStartCooldown
+		return false, "Target sedang dalam jeda server"
+	end
+
+	State.ValidationFlags.heistStarted = true
+	State.RobTimerLeft = State.HeistEndTime > 0 and math.max(0, State.HeistEndTime - time()) or 0
+	return true
+end
+
+-- ============================================================================
+-- PENGIRIMAN & CASHOUT (dengan fallback deteksi dropoff kuat)
+-- ============================================================================
+local function WaitForHeistEnd()
+	local t0 = os.clock()
+	local snapshotAsked = false
+	SetPhase(PHASE.ROB_TIMER, "TimerRob", "Menunggu timer perampokan selesai...")
+	while os.clock() - t0 < CONFIG.HeistTimeout do
+		if State.StopRequested or State.Panic then return false, "Dihentikan saat menunggu timer rob" end
+		local nowTimer = time()
+		if State.HeistEndTime > 0 and State.HeistActive then
+			local left = math.max(0, math.ceil(State.HeistEndTime - nowTimer))
+			State.RobTimerLeft = left
+			State.ActionSummary = "Menunggu timer perampokan (" .. left .. " detik tersisa)"
+		elseif State.HeistActive then
+			State.ActionSummary = "Perampokan sedang berlangsung..."
+		end
+		if State.DropoffActive or State.LootSecuredSeen then
+			State.RobTimerLeft = 0
+			return true
+		end
+		if State.HeistStartedSeen and not State.HeistActive then
+			State.RobTimerLeft = 0
+			return true
+		end
+		if State.HeistStartedSeen and State.HeistEndTime > 0 and nowTimer > State.HeistEndTime + 20 then
+			State.RobTimerLeft = 0
+			return true
+		end
+		if not snapshotAsked and os.clock() - t0 > 3 then
+			snapshotAsked = true
+			local rem = GetRemotes()
+			if rem and rem.RobberyUI then
+				pcall(function() rem.RobberyUI:FireServer({ type = "RequestSnapshot" }) end)
+			end
+		end
+		task.wait(0.2)
+	end
+	return false, "Batas waktu tunggu timer rob habis"
+end
+
+local function WaitForDropoff()
+	local t0 = os.clock()
+	local snapshotAsked = false
+	SetPhase(PHASE.WAIT_DROPOFF, "TungguDropoff", "Menunggu lokasi dropoff dari server...")
+	while os.clock() - t0 < CONFIG.DropoffTimeout do
+		if State.StopRequested or State.Panic or CORSA_UNLOADED then
+			return false, "Dihentikan saat menunggu dropoff"
+		end
+
+		local pos = ToVector3(State.CurrentDropoffPos)
+		if pos then
+			State.CurrentDropoffPos = pos
+			return true
+		end
+
+		if State.CurrentDropoffName and #tostring(State.CurrentDropoffName) > 0 then
+			local mappedPos, cleanName = LookupDropoffPos(State.CurrentDropoffName)
+			State.CurrentDropoffName = cleanName
+			if mappedPos then
+				State.CurrentDropoffPos = mappedPos
+				State.DropoffActive = true
+				return true
+			end
+		end
+
+		if not snapshotAsked and os.clock() - t0 > 0.8 then
+			snapshotAsked = true
+			local rem = GetRemotes()
+			if rem and rem.RobberyUI then
+				pcall(function() rem.RobberyUI:FireServer({ type = "RequestSnapshot" }) end)
+			end
+		elseif snapshotAsked and os.clock() - t0 > 3 then
+			-- Snapshot pertama tidak cukup: minta ulang (throttle) sambil nunggu.
+			State.ActionSummary = "Meminta status dropoff ke server..."
+			local rem = GetRemotes()
+			if rem and rem.RobberyUI then
+				pcall(function() rem.RobberyUI:FireServer({ type = "RequestSnapshot" }) end)
+			end
+			snapshotAsked = false
+			local tRe = os.clock()
+			while os.clock() - tRe < 1.2 do
+				if State.StopRequested or State.Panic then return false, "Dihentikan saat menunggu dropoff" end
+				if ToVector3(State.CurrentDropoffPos) then
+					State.CurrentDropoffPos = ToVector3(State.CurrentDropoffPos)
+					return true
+				end
+				task.wait(0.1)
+			end
+		end
+		task.wait(0.1)
+	end
+	return false, "Lokasi dropoff belum diterima"
+end
+
+local function ResolveDropoffPart()
+	local pos = ToVector3(State.CurrentDropoffPos)
+	local name = State.CurrentDropoffName
+	local robbery = Workspace:FindFirstChild("Robbery")
+	local drops = robbery and robbery:FindFirstChild("Dropoffs")
+	local nameL = name and name:lower() or nil
+	local best, bestD
+
+	if drops then
+		for _, d in ipairs(drops:GetDescendants()) do
+			if d:IsA("BasePart") then
+				local dn = d.Name:lower()
+				local parentName = (d.Parent and d.Parent.Name:lower()) or ""
+				local isName = nameL and (dn:find(nameL, 1, true) or nameL:find(dn, 1, true) or parentName:find(nameL, 1, true))
+				if pos then
+					local dist = (d.Position - pos).Magnitude
+					if dist <= 85 then
+						if isName then return d end
+						if not bestD or dist < bestD then
+							bestD = dist
+							best = d
+						end
+					end
+				elseif isName then
+					return d
+				end
+			end
+		end
+	end
+
+	if not best and pos and robbery then
+		for _, obj in ipairs(robbery:GetDescendants()) do
+			if obj:IsA("BasePart") and FindPromptInPart(obj) then
+				local dist = (obj.Position - pos).Magnitude
+				if dist <= 85 and (not bestD or dist < bestD) then
+					bestD = dist
+					best = obj
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function TrySellAt(part, fallbackPos)
+	local rem = GetRemotes()
+	local prompt = GetPrompt(part, fallbackPos)
+	if not prompt then return { error = "Titik jual loot belum siap" } end
+
+	State.ValidationFlags.cashoutCompleted = false
+	local notes = {}
+	local conn
+	if rem and rem.NotifyEvent then
+		conn = rem.NotifyEvent.OnClientEvent:Connect(function(title, text)
+			table.insert(notes, (tostring(title or "") .. " " .. tostring(text or "")):lower())
+		end)
+	end
+
+	local cash0 = GetCash()
+	local remSnap = rem and rem.RobberyUI
+	pcall(function()
+		if remSnap and remSnap:IsA("RemoteEvent") then
+			remSnap:FireServer({ type = "RequestSnapshot" })
+		end
+	end)
+	pcall(function()
+		if type(fireproximityprompt) == "function" then
+			fireproximityprompt(prompt)
+		else
+			prompt:InputHoldBegin()
+			task.wait(prompt.HoldDuration + 0.3)
+			prompt:InputHoldEnd()
+		end
+	end)
+
+	local t0 = os.clock()
+	while os.clock() - t0 < 2.0 do
+		task.wait(0.05)
+		local joined = table.concat(notes, " || ")
+		if joined:find("sold", 1, true) or joined:find("expired", 1, true) or joined:find("no loot", 1, true) then
+			break
+		end
+	end
+	if conn then conn:Disconnect() end
+
+	local cash1 = GetCash()
+	local text = table.concat(notes, " || ")
+	local res = {
+		cash = cash1,
+		delta = (cash0 >= 0 and cash1 >= 0) and (cash1 - cash0) or 0,
+	}
+	-- Sold = event Cashout server / notifikasi "loot sold" / kas naik. Diutamakan
+	-- supaya penjualan yang sudah berhasil tidak dianggap gagal & loot hilang.
+	if State.ValidationFlags.cashoutCompleted
+		or text:find("loot sold", 1, true)
+		or text:find("you sold", 1, true)
+		or text:find("sold for", 1, true)
+		or res.delta > 0
+	then
+		res.sold = true
+	elseif text:find("expired", 1, true) then
+		res.expired = true
+	elseif text:find("no loot", 1, true) then
+		res.noLoot = true
+	elseif text:find("travel more", 1, true) then
+		res.travelMore = tonumber(text:match("%((%d+)%%%)")) or 0
+	elseif text:find("wait%s+%d+", 1, true) then
+		local secs = tonumber(text:match("wait%s+(%d+)"))
+		-- Clamp kecil: jangan diam berdetik-detik karena teks asing.
+		res.waitSecs = math.clamp(secs or 2, 1, 8)
+	end
+	return res
+end
+
+local function ExtraRoadTravel(dropoffPos, percent)
+	if State.StopRequested or State.Panic or CORSA_UNLOADED then return end
+	local _, hrp = GetCharacter()
+	if not hrp then return end
+	local remaining = math.clamp(((100 - (percent or 0)) / 100) * 4200, 800, 3200)
+	local ref = (State.Target and ToVector3(State.Target.pos)) or Vector3.new(dropoffPos.X + 600, dropoffPos.Y, dropoffPos.Z)
+	local dir = Flat(ref) - Flat(dropoffPos)
+	if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
+	dir = dir.Unit
+	local outPos = Vector3.new(dropoffPos.X + dir.X * (remaining * 0.55), dropoffPos.Y, dropoffPos.Z + dir.Z * (remaining * 0.55))
+
+	local p1 = BuildRoadPath(hrp.Position, outPos)
+	if p1 then GlideAlong(p1, nil, outPos) end
+	if State.StopRequested or State.Panic or CORSA_UNLOADED then return end
+
+	local _, hrp2 = GetCharacter()
+	if hrp2 then
+		local p2 = BuildRoadPath(hrp2.Position, dropoffPos)
+		if p2 then GlideAlong(p2, nil, dropoffPos) end
+	end
+end
+
+local function DeliverAndCashout(skipWaitRob)
+	local _, hrp = GetCharacter()
+	if not hrp then return false, "Karakter belum siap" end
+
+	if not skipWaitRob then
+		local ok, err = WaitForHeistEnd()
+		if not ok then return false, err end
+		SaveCycleCache()
+	end
+
+	local ok, err = WaitForDropoff()
+	if not ok then return false, err end
+	if State.StopRequested or State.Panic then return false, "Dihentikan" end
+	SaveCycleCache()
+
+	local goal = ToVector3(State.CurrentDropoffPos)
+	if not goal then return false, "Koordinat dropoff tidak tersedia" end
+	State.CurrentDropoffPos = goal
+	if State.DropoffExpireTime > 0 and time() > State.DropoffExpireTime - 5 then
+		return false, "Waktu dropoff sudah habis"
+	end
+
+	local dropLabel = tostring(State.CurrentDropoffName or "Dropoff")
+	SetPhase(PHASE.TO_DROPOFF, "Perjalanan", "Menuju dropoff " .. dropLabel .. " lewat jalan raya...")
+	State.TravelProgress = 0
+	local traveled, moved = TravelTo(goal, dropLabel)
+	if State.StopRequested or State.Panic then return false, "Dihentikan saat perjalanan" end
+	if not traveled then
+		return false, tostring(moved)
+	end
+	State.ValidationFlags.deliveryCompleted = true
+
+	local part
+	local t0 = os.clock()
+	while os.clock() - t0 < 5 do
+		part = ResolveDropoffPart()
+		if part or FindPromptNearPos(goal, 65) then break end
+		task.wait(0.25)
+	end
+	if not part and not FindPromptNearPos(goal, 65) then
+		return false, "Area dropoff belum termuat"
+	end
+
+	local sellPrompt = GetPrompt(part, goal)
+	PlaceAtStand(part, FindStandSpot(part, sellPrompt, goal), goal, sellPrompt)
+	task.wait(0.35)
+
+	SetPhase(PHASE.CASHOUT, "Cashout", "Menjual loot di " .. dropLabel .. "...")
+	local cash0 = GetCash()
+	local sellBudget = os.clock() + 45
+	for attempt = 1, CONFIG.MaxExtraTravelLoops do
+		if State.StopRequested or State.Panic then return false, "Dihentikan saat menjual loot" end
+		if os.clock() > sellBudget then
+			-- Berhenti diam terlalu lama; cache tetap ada agar dicoba lagi (tidak rugi).
+			return false, "Penjualan belum berhasil, akan dicoba ulang"
+		end
+		local res = TrySellAt(part, goal)
+		if res.error then return false, res.error end
+
+		if res.sold then
+			local delta = res.delta > 0 and res.delta or math.max(0, (res.cash or 0) - cash0)
+			State.SessionGain = State.SessionGain + delta
+			State.LastDelta = delta
+			State.TotalRobs = State.TotalRobs + 1
+			State.CurrentCash = res.cash and res.cash >= 0 and res.cash or GetCash()
+			State.ValidationFlags.cashoutCompleted = true
+			State.OutcomeSummary = "Berhasil terjual" .. (delta > 0 and (" +" .. FormatCash(delta)) or "")
+			return true, State.OutcomeSummary
+		end
+
+		if res.expired then return false, "Loot kedaluwarsa sebelum terjual" end
+		if res.noLoot then return false, "Tidak ada loot tersisa untuk dijual" end
+
+		if res.waitSecs then
+			State.ActionSummary = "Menunggu " .. res.waitSecs .. " detik sebelum jual loot..."
+			task.wait(res.waitSecs + 0.25)
+		elseif res.travelMore then
+			State.ActionSummary = "Menambah jarak tempuh (" .. res.travelMore .. "%)..."
+			ExtraRoadTravel(goal, res.travelMore)
+			PlaceAtStand(part, FindStandSpot(part, sellPrompt, goal), goal, sellPrompt)
+			task.wait(0.2)
+		else
+			State.ActionSummary = "Mengulang percobaan jual loot #" .. attempt
+			task.wait(0.5)
+		end
+	end
+	return false, "Penjualan belum berhasil, akan dicoba ulang"
+end
+
+-- ============================================================================
+-- CACHE PROGRES + RESUME PINTAR (WAIT_ROB / DROPOFF / STANDBY) + PANIC
+-- ============================================================================
+SaveCycleCache = function()
+	local pos = ToVector3(State.CurrentDropoffPos)
+	local cache = {
+		cycleId = State.CycleId,
+		targetId = State.Target and State.Target.id or nil,
+		targetName = State.Target and State.Target.name or State.TargetName,
+		heistStarted = State.HeistStartedSeen,
+		heistActive = State.HeistActive,
+		heistEndsAt = tonumber(State.HeistEndTime) or 0,
+		lootSecured = State.LootSecuredSeen,
+		dropoffActive = State.DropoffActive,
+		dropoffName = State.CurrentDropoffName,
+		dropoffPos = pos and { X = pos.X, Y = pos.Y, Z = pos.Z } or nil,
+		dropoffExpiresAt = tonumber(State.DropoffExpireTime) or 0,
+		savedAt = time(),
+	}
+	getgenv().CORSA_CYCLE_CACHE = cache
+end
+
+ClearCycleCache = function()
+	getgenv().CORSA_CYCLE_CACHE = nil
+end
+
+local function ResetActiveRobState()
+	State.Target = nil
+	State.TargetName = "-"
+	State.RobTimerLeft = 0
+	State.HeistActive = false
+	State.HeistStartedSeen = false
+	State.LootSecuredSeen = false
+	State.HeistEndTime = 0
+	State.DropoffActive = false
+	State.CurrentDropoffPos = nil
+	State.CurrentDropoffName = nil
+	State.DropoffPayload = nil
+	State.DropoffExpireTime = 0
+	State.TravelProgress = 0
+	State.TravelRemaining = 0
+end
+
+local function ClassifyPendingState()
+	local nowTimer = time()
+	local dropPos = ToVector3(State.CurrentDropoffPos)
+	if not dropPos and State.CurrentDropoffName then
+		local mappedPos, cleanName = LookupDropoffPos(State.CurrentDropoffName)
+		State.CurrentDropoffName = cleanName
+		if mappedPos then
+			dropPos = mappedPos
+			State.CurrentDropoffPos = mappedPos
+		end
+	end
+
+	if State.LootSecuredSeen or State.DropoffActive or dropPos ~= nil then
+		return "DROPOFF"
+	end
+	if State.HeistActive or (State.HeistStartedSeen and State.HeistEndTime > nowTimer) then
+		return "WAIT_ROB"
+	end
+	if State.HeistStartedSeen and State.HeistEndTime > 0 and nowTimer >= State.HeistEndTime then
+		return "DROPOFF"
+	end
+	return "STANDBY"
+end
+
+local function TryResumePending()
+	local cache = getgenv().CORSA_CYCLE_CACHE
+	if type(cache) ~= "table" then return false end
+	if cache.savedAt and (time() - cache.savedAt) > CONFIG.CacheMaxAge then
+		ClearCycleCache()
+		return false
+	end
+
+	if cache.targetName and cache.targetName ~= "-" then
+		State.TargetName = cache.targetName
+		if not State.Target and cache.targetId then
+			State.Target = { id = cache.targetId, name = cache.targetName }
+		end
+	end
+	if cache.heistStarted then State.HeistStartedSeen = true end
+	if cache.heistActive then State.HeistActive = true end
+	if (tonumber(cache.heistEndsAt) or 0) > 0 then
+		State.HeistEndTime = tonumber(cache.heistEndsAt) or 0
+	end
+	if cache.lootSecured then State.LootSecuredSeen = true end
+	if cache.dropoffActive then State.DropoffActive = true end
+	if cache.dropoffName then State.CurrentDropoffName = cache.dropoffName end
+	if cache.dropoffPos then
+		State.CurrentDropoffPos = ToVector3(cache.dropoffPos)
+	end
+	if (tonumber(cache.dropoffExpiresAt) or 0) > 0 then
+		State.DropoffExpireTime = tonumber(cache.dropoffExpiresAt) or 0
+	end
+
+	local rem = GetRemotes()
+	if rem and rem.RobberyUI then
+		pcall(function() rem.RobberyUI:FireServer({ type = "RequestSnapshot" }) end)
+	end
+	-- Tunggu singkat untuk snapshot fresh (round-trip biasanya <200 ms) supaya
+	-- tidak berdiri diam, lalu klasifikasi segera.
+	local waited = 0
+	while waited < 0.35 do
+		if State.DropoffActive or State.LootSecuredSeen then break end
+		task.wait(0.05)
+		waited = waited + 0.05
+	end
+
+	local mode = ClassifyPendingState()
+	if mode == "STANDBY" then
+		ClearCycleCache()
+		return false
+	end
+
+	local skipWaitRob = false
+	if mode == "WAIT_ROB" then
+		local left = State.HeistEndTime > 0 and math.max(0, math.ceil(State.HeistEndTime - time())) or 0
+		State.RobTimerLeft = left
+		SetPhase(
+			PHASE.ROB_TIMER,
+			"LanjutTimerRob",
+			left > 0 and ("Melanjutkan rob: timer " .. left .. "d, menunggu selesai...") or "Melanjutkan rob: menunggu selesai..."
+		)
+	else
+		skipWaitRob = true
+		SetPhase(PHASE.WAIT_DROPOFF, "SegeraDropoff", "Melanjutkan proses: segera menuju dropoff...")
+	end
+
+	if Fluent then
+		pcall(function()
+			Fluent:Notify({
+				Title = "Corsa Hub",
+				Content = mode == "WAIT_ROB" and "Melanjutkan menunggu timer rob selesai" or "Melanjutkan ke proses dropoff",
+				Duration = 3,
+			})
+		end)
+	end
+
+	local ok, err = DeliverAndCashout(skipWaitRob)
+	if ok then
+		State.OutcomeSummary = err or "Loot terjual"
+		if Fluent then
+			pcall(function()
+				Fluent:Notify({ Title = "Corsa Hub", Content = State.OutcomeSummary, Duration = 3 })
+			end)
+		end
+		ResetActiveRobState()
+		ClearCycleCache()
+		return true
+	end
+
+	State.OutcomeSummary = "Gagal lanjut: " .. tostring(err)
+	if HasActiveRobProgress() then
+		-- Loot MASIH di tangan: pertahankan cache supaya siklus berikutnya
+		-- langsung mencoba dropoff/jual lagi, tidak pindah target dan rugi.
+		return true
+	end
+	ResetActiveRobState()
+	ClearCycleCache()
+	return true
+end
+
+local function SyncFarmToggle(val)
+	if FarmToggleRef then
+		SyncingToggle = true
+		pcall(ToggleApply, FarmToggleRef, val)
+		SyncingToggle = false
+	end
+end
+
+local function PanicStop()
+	State.RunGen = State.RunGen + 1
+	State.Panic = true
+	State.Draining = false
+	State.StopRequested = true
+	State.Running = false
+	SetPhase(PHASE.PANIC, "Panic", "Dihentikan paksa, progres dibersihkan")
+	State.OutcomeSummary = "Dihentikan paksa (PANIC)"
+	ClearCycleCache()
+	ResetActiveRobState()
+	local rem = GetRemotes()
+	if rem and rem.RobberyUI then
+		pcall(function() rem.RobberyUI:FireServer({ type = "ClearMyLoot" }) end)
+	end
+	RestoreNormalSpeed()
+	OverlayDestroy()
+	SyncFarmToggle(false)
+	if Fluent then
+		pcall(function()
+			Fluent:Notify({ Title = "Corsa Hub", Content = "PANIC aktif: siklus dihentikan & progres dihapus", Duration = 3 })
+		end)
+	end
+	task.delay(0.5, function() State.Panic = false end)
+end
+
+-- ============================================================================
+-- SIKLUS FARM UTAMA
+-- ============================================================================
+local function RunFarmCycle()
+	if State.Panic then return end
+	if State.Running then
+		if State.Draining then
+			State.Draining = false
+			State.StopRequested = false
+			State.ActionSummary = "Drain dibatalkan, siklus dilanjutkan"
+			if Fluent then
+				pcall(function()
+					Fluent:Notify({ Title = "Corsa Hub", Content = "Farm dilanjutkan", Duration = 2 })
+				end)
+			end
+		end
+		return
+	end
+
+	State.RunGen = State.RunGen + 1
+	local myGen = State.RunGen
+	State.Running = true
+	State.StopRequested = false
+	State.Draining = false
+	State.TeamJoinAttempts = 0
+	LastTargetId = nil
+	ApplyFarmSpeed()
+	if State.Overlay and not Overlay.Built then OverlayBuild() end
+
+	State.ActiveThread = task.spawn(function()
+		while IsRunActive(myGen) and not State.Draining do
+			local cycleId = State.CycleId + 1
+			State.CycleId = cycleId
+
+			-- 1. Tim Criminal (wajib terverifikasi sebelum lanjut ke lokasi heist)
+			SetPhase(PHASE.JOIN_TEAM, "CekTim", "Memeriksa & memilih job/tim Criminal...")
+			local ok, err = JoinCriminalTeam()
+			if not IsRunActive(myGen) then break end
+			if not ok then
+				State.OutcomeSummary = tostring(err)
+				State.CooldownLeft = 1.5
+				SetPhase(PHASE.IDLE, "GagalJob", tostring(err))
+				local waited = 0
+				while waited < 1.5 and IsRunActive(myGen) and not State.Draining do
+					task.wait(0.15)
+					waited = waited + 0.15
+				end
+				State.CooldownLeft = 0
+				continue
+			end
+
+			-- 2. Remote
+			SetPhase(PHASE.SCAN_TARGET, "CekKoneksi", "Memverifikasi jalur data perampokan...")
+			local rem = GetRemotes()
+			if not rem or not rem.RobberyUI then
+				State.OutcomeSummary = "Koneksi sistem perampokan belum siap"
+				task.wait(1)
+				continue
+			end
+
+			-- 2b. Resume pintar dari progres tertunda (timer rob / dropoff)
+			local resumed = TryResumePending()
+			if not IsRunActive(myGen) then break end
+			if resumed then
+				if State.Draining then break end
+				SetPhase(PHASE.IDLE, "Jeda", "Proses tertunda selesai, menyiapkan siklus baru...")
+				task.wait(0.3)
+				continue
+			end
+
+			-- 2c. Cek apakah Robbery masih terkunci (Robberies unlock in Xs)
+			local unlocked, unlockLeft = SyncJobAndRobberyStatus()
+			if not unlocked then
+				local waitSecs = math.clamp(unlockLeft > 0 and unlockLeft or 15, 2, 300)
+				State.OutcomeSummary = "Robbery terkunci, menunggu unlock"
+				local waited = 0
+				while waited < waitSecs and IsRunActive(myGen) and not State.Draining do
+					local stillLocked, remUnlock = SyncJobAndRobberyStatus()
+					if not stillLocked then break end
+					local showSec = remUnlock > 0 and remUnlock or math.max(1, math.ceil(waitSecs - waited))
+					State.CooldownLeft = showSec
+					SetPhase(PHASE.LOCKED, "Terkunci", "Robbery terkunci — unlock dalam " .. showSec .. " detik")
+					task.wait(0.25)
+					waited = waited + 0.25
+				end
+				State.CooldownLeft = 0
+				continue
+			end
+
+			-- 3. Pindai & pilih target terbaik (segera pakai tier rendah yang ready)
+			SetPhase(PHASE.SCAN_TARGET, "PindaiTarget", "Memindai target perampokan terbaik...")
+			DiscoverHeistLocations()
+			local target = SelectBestTarget(LastTargetId)
+			if not IsRunActive(myGen) then break end
+			if not target then
+				State.OutcomeSummary = "Semua target sedang jeda"
+				target = WaitForAnyTarget(myGen, LastTargetId)
+				if not IsRunActive(myGen) then break end
+				if not target then
+					State.CooldownLeft = 0
+					SetPhase(PHASE.IDLE, "MenungguTarget", "Tidak ada target, mengulang pindaian...")
+					task.wait(1)
+					continue
+				end
+				DiscoverHeistLocations()
+			end
+			State.CooldownLeft = 0
+			State.Target = target
+			State.TargetName = target.name
+			State.CashBefore = GetCash()
+
+			-- 4. Menuju titik heist
+			SetPhase(PHASE.TO_HEIST, "KeTarget", "Menuju titik interaksi " .. target.name .. "...")
+			ok, err = TeleportToHeist(target)
+			if not IsRunActive(myGen) then break end
+			if not ok then
+				State.OutcomeSummary = "Gagal ke target: " .. tostring(err)
+				State.LocationCooldowns[target.id] = os.clock() + CONFIG.FailedStartCooldown
+				task.wait(0.4)
+				continue
+			end
+
+			-- 5. Mulai heist
+			SetPhase(PHASE.START_HEIST, "MulaiRob", "Memulai perampokan di " .. target.name .. "...")
+			-- Simpan cache juga sebelum mencoba: kalau terkena cooldown store atau
+			-- koneksi jatuh, progres tidak akan hilang sama sekali.
+			SaveCycleCache()
+			ok, err = TriggerAndMonitorHeist(target.id)
+			if not IsRunActive(myGen) then break end
+			if not ok then
+				State.OutcomeSummary = tostring(err)
+				task.wait(0.4)
+				continue
+			end
+
+			-- 6. Timer rob -> dropoff -> jual loot
+			SaveCycleCache()
+			State.ValidationFlags.heistStarted = true
+			ok, err = DeliverAndCashout(false)
+			if not IsRunActive(myGen) then break end
+			if ok then
+				State.OutcomeSummary = err or "Loot berhasil dijual"
+				State.SellRetries = 0
+				if Fluent then
+					pcall(function()
+						Fluent:Notify({ Title = "Corsa Hub", Content = State.OutcomeSummary, Duration = 3 })
+					end)
+				end
+			else
+				State.OutcomeSummary = "Selesai dengan kendala: " .. tostring(err)
+			end
+
+			if ok then
+				State.LocationCooldowns[target.id] = os.clock() + CONFIG.PostRobCooldown
+				ClearCycleCache()
+				ResetActiveRobState()
+			elseif HasActiveRobProgress() then
+				-- Loot belum/baru sebagian terjual: JANGAN buang progres. Cache
+				-- disimpan supaya siklus berikutnya resume dropoff dan jual ulang,
+				-- jadi tidak pindah target dan rugi.
+				local dropoffLost = State.DropoffExpireTime > 0 and time() >= State.DropoffExpireTime
+				State.SellRetries = (State.SellRetries or 0) + 1
+				if State.Draining then break end
+				if dropoffLost or State.SellRetries >= 3 then
+					-- Waktu dropoff habis / sudah 3x gagal: loot memang hilang,
+					-- bersihkan state agar tidak looping diam tanpa akhir.
+					State.SellRetries = 0
+					State.LocationCooldowns[target.id] = os.clock() + CONFIG.FailedStartCooldown
+					ClearCycleCache()
+					ResetActiveRobState()
+					SetPhase(PHASE.IDLE, "Jeda", "Waktu dropoff habis, lanjut target berikutnya...")
+					task.wait(0.3)
+				else
+					SetPhase(PHASE.IDLE, "RetryJual", "Loot belum terjual, segera coba jual lagi (" .. State.SellRetries .. "/3)...")
+					task.wait(0.5)
+					continue
+				end
+			else
+				State.LocationCooldowns[target.id] = os.clock() + CONFIG.FailedStartCooldown
+				ClearCycleCache()
+				ResetActiveRobState()
+			end
+			LastTargetId = target.id
+			if State.Draining then break end
+			-- Jeda sesingkat mungkin: kalau masih ada heist siap (termasuk tier
+			-- rendah), siklus berikutnya langsung bergerak tanpa diam lama.
+			if IsRunActive(myGen) and not State.Draining then
+				local nextUp = SelectBestTarget(LastTargetId)
+				if nextUp then
+					SetPhase(PHASE.IDLE, "Jeda", "Loot terjual, lanjut ke " .. nextUp.name .. "...")
+					task.wait(0.2)
+				else
+					SetPhase(PHASE.IDLE, "Jeda", "Loot terjual, menunggu heist siap...")
+					task.wait(0.5)
+				end
+			end
+		end
+
+		if State.RunGen == myGen then
+			State.Running = false
+			State.Draining = false
+			SetPhase(PHASE.IDLE, "Berhenti", "Farm dihentikan")
+			if not HasActiveRobProgress() then
+				ClearCycleCache()
+			end
+			RestoreNormalSpeed()
+			OverlayDestroy()
+			SyncFarmToggle(false)
+		end
+	end)
+end
+
+local function StopFarm()
+	-- Jika tidak ada progres rob aktif, hentikan langsung tanpa cache dan tanpa drain.
+	if not HasActiveRobProgress() then
+		State.RunGen = State.RunGen + 1
+		State.Draining = false
+		State.StopRequested = true
+		State.Running = false
+		State.CooldownLeft = 0
+		SetPhase(PHASE.IDLE, "Berhenti", "Farm dimatikan langsung")
+		ClearCycleCache()
+		ResetActiveRobState()
+		RestoreNormalSpeed()
+		OverlayDestroy()
+		SyncFarmToggle(false)
+		if Fluent then
+			pcall(function()
+				Fluent:Notify({ Title = "Corsa Hub", Content = "Farm dimatikan langsung", Duration = 2 })
+			end)
+		end
+		return
+	end
+
+	if State.Running and not State.StopRequested and not State.Panic then
+		SaveCycleCache()
+		State.Draining = true
+		SetPhase(PHASE.DRAINING, "Menyelesaikan", "Menyelesaikan rob aktif sebelum berhenti...")
+		if Fluent then
+			pcall(function()
+				Fluent:Notify({ Title = "Corsa Hub", Content = "Menyelesaikan rob aktif sebelum berhenti...", Duration = 3 })
+			end)
+		end
+		return
+	end
+
+	State.RunGen = State.RunGen + 1
+	State.StopRequested = true
+	State.Running = false
+	State.Draining = false
+	SetPhase(PHASE.IDLE, "Berhenti", "Farm dihentikan")
+	RestoreNormalSpeed()
+	OverlayDestroy()
+	SyncFarmToggle(false)
+end
+
+-- ============================================================================
+-- GUI
+-- ============================================================================
+local Elements = {}
+local ElementCache = {}
+
+local function GetElementModule(kind)
+	if ElementCache[kind] then return ElementCache[kind] end
+	if not Fluent or not Fluent.Elements then return nil end
+	if type(debug) ~= "table" or type(debug.getupvalue) ~= "function" then return nil end
+	local dispatcher = Fluent.Elements["Add" .. kind]
+	if type(dispatcher) ~= "function" then return nil end
+	local i = 1
+	while true do
+		local vals = { pcall(debug.getupvalue, dispatcher, i) }
+		if not vals[1] then break end
+		for j = 2, #vals do
+			local v = vals[j]
+			if type(v) == "table" and type(v.New) == "function" and v.__type == kind then
+				ElementCache[kind] = v
+				return v
+			end
+		end
+		i = i + 1
+		if i > 6 then break end
+	end
+	return nil
+end
+
+local function AddElement(parent, kind, name, options)
+	if not (parent and Fluent) then return nil end
+	if kind == "Button" or kind == "Paragraph" then
+		local ok, obj = pcall(function() return parent["Add" .. kind](options) end)
+		return ok and obj or nil
+	end
+	local mod = GetElementModule(kind)
+	if not mod then return nil end
+	local carrier = { Library = Fluent, Container = parent.Container, ScrollFrame = parent.ScrollFrame, Type = parent.Type }
+	local ok, obj = pcall(mod.New, carrier, name, options)
+	return ok and obj or nil
+end
+
+local function AddDropdown(parent, name, opts)
+	local ctrl = AddElement(parent, "Dropdown", name, opts)
+	if ctrl then return ctrl end
+	local values = opts.Values or {}
+	local current = (opts.Default ~= nil) and opts.Default or (values[1] or "")
+	local picked = { Value = current }
+	local label = opts.Title or name
+	parent:AddParagraph({ Title = label, Content = "Saat ini: " .. tostring(current) .. " (pilih di bawah)" })
+	for _, v in ipairs(values) do
+		parent:AddButton({
+			Title = "> " .. tostring(v),
+			Description = "Pilih " .. tostring(v),
+			Callback = function()
+				picked.Value = v
+				if opts.Callback then opts.Callback(v) end
+			end,
+		})
+	end
+	picked.Set = function() end
+	return picked
+end
+
+ToggleApply = function(ctrl, value)
+	if not ctrl then return end
+	if type(ctrl.SetValue) == "function" then pcall(ctrl.SetValue, ctrl, value)
+	elseif type(ctrl.Set) == "function" then pcall(ctrl.Set, ctrl, value) end
+end
+
+local function AddToggle(parent, name, opts)
+	local ctrl = AddElement(parent, "Toggle", name, opts)
+	if ctrl then return ctrl end
+	local value = opts.Default and true or false
+	local title = opts.Title or "Toggle"
+	local state = { Value = value }
+	local function refresh()
+		if state.btn then pcall(function() state.btn:SetTitle(title .. " - " .. (state.Value and "ON" or "OFF")) end) end
+	end
+	state.btn = parent:AddButton({
+		Title = title .. " - " .. (value and "ON" or "OFF"),
+		Description = opts.Description or "",
+		Callback = function()
+			state.Value = not state.Value
+			if opts.Callback then opts.Callback(state.Value) end
+			refresh()
+		end,
+	})
+	state.Set = function(_, v)
+		state.Value = v and true or false
+		refresh()
+	end
+	state.SetValue = state.Set
+	return state
+end
+
+-- Kartu ringkasan kontras tinggi: teks label & angka jelas terbaca
+local Cells = {}
+local function AddInfoCard(parent, rows)
+	local rowHeight = 46
+	local card = Instance.new("Frame")
+	card.Name = "CorsaInfoCard"
+	card.Size = UDim2.new(1, 0, 0, 16 + #rows * (rowHeight + 6))
+	card.BackgroundColor3 = THEME.Card
+	card.BackgroundTransparency = 0
+	card.BorderSizePixel = 0
+	card.Parent = parent.Container or parent
+
+	local corner = Instance.new("UICorner", card)
+	corner.CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", card)
+	stroke.Color = THEME.Border
+	stroke.Thickness = 1.2
+	stroke.Transparency = 0.15
+
+	local pad = Instance.new("UIPadding", card)
+	pad.PaddingTop = UDim.new(0, 8)
+	pad.PaddingBottom = UDim.new(0, 8)
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+
+	local list = Instance.new("UIListLayout", card)
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+
+	for r, row in ipairs(rows) do
+		local rowFrame = Instance.new("Frame")
+		rowFrame.Name = "Row" .. r
+		rowFrame.Size = UDim2.new(1, 0, 0, rowHeight)
+		rowFrame.BackgroundTransparency = 1
+		rowFrame.Parent = card
+
+		local rowList = Instance.new("UIListLayout", rowFrame)
+		rowList.FillDirection = Enum.FillDirection.Horizontal
+		rowList.Padding = UDim.new(0, 6)
+		rowList.SortOrder = Enum.SortOrder.LayoutOrder
+
+		for c, cell in ipairs(row) do
+			local col = Instance.new("Frame")
+			col.Name = "C" .. c
+			col.Size = UDim2.new(1 / #row, -6, 1, 0)
+			col.BackgroundTransparency = 1
+			col.Parent = rowFrame
+
+			local label = Instance.new("TextLabel")
+			label.Size = UDim2.new(1, 0, 0, 16)
+			label.Position = UDim2.new(0, 0, 0, 2)
+			label.BackgroundTransparency = 1
+			label.Font = Enum.Font.GothamMedium
+			label.TextSize = 11.5
+			label.TextColor3 = THEME.TextMuted
+			label.TextXAlignment = Enum.TextXAlignment.Left
+			label.TextTruncate = Enum.TextTruncate.AtEnd
+			label.Text = cell[1]
+			label.Parent = col
+
+			local value = Instance.new("TextLabel")
+			value.Size = UDim2.new(1, 0, 0, 22)
+			value.Position = UDim2.new(0, 0, 0, 20)
+			value.BackgroundTransparency = 1
+			value.Font = Enum.Font.GothamBold
+			value.TextSize = 14
+			value.TextColor3 = THEME.Text
+			value.TextXAlignment = Enum.TextXAlignment.Left
+			value.TextTruncate = Enum.TextTruncate.AtEnd
+			value.Text = cell[2] or "-"
+			value.Parent = col
+
+			Cells[cell[1]] = value
+		end
+	end
+	return card
+end
+
+local function DynamicWindowSize()
+	local cam = Workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local w = math.clamp(math.floor(vp.X * 0.78), 340, 560)
+	local h = math.clamp(math.floor(vp.Y * 0.78), 340, 520)
+	return UDim2.fromOffset(w, h)
+end
+
+local Window = nil
+local Tabs = nil
+
+if Fluent then
+	Window = Fluent:CreateWindow({
+		Title = "Corsa Hub",
+		SubTitle = "Auto-Farm Criminal",
+		TabWidth = 132,
+		Size = DynamicWindowSize(),
+		Acrylic = false,
+		Theme = "Dark",
+		MinimizeKey = Enum.KeyCode.RightShift,
+	})
+
+	Tabs = {
+		Farm = Window:AddTab({ Title = "Farm", Icon = "activity" }),
+		Atur = Window:AddTab({ Title = "Atur", Icon = "settings" }),
+		Pengaturan = Window:AddTab({ Title = "Pengaturan", Icon = "sliders-horizontal" }),
+	}
+
+	-- Pastikan tab pertama yang terbuka selalu Farm
+	pcall(function()
+		if type(Window.SelectTab) == "function" then
+			Window:SelectTab(1)
+		elseif Tabs.Farm and type(Tabs.Farm.Select) == "function" then
+			Tabs.Farm:Select()
+		end
+	end)
+
+	Tabs.Farm:AddSection("Kontrol")
+	local FarmToggle = AddToggle(Tabs.Farm, "AutoFarmCriminal", {
+		Title = "Auto Farm Criminal",
+		Description = "Sakelar utama • mati instan saat idle, lanjut saat ada rob aktif",
+		Default = false,
+		Callback = function(on)
+			if SyncingToggle then return end
+			if on then
+				RunFarmCycle()
+				Fluent:Notify({ Title = "Corsa Hub", Content = "Farm aktif", Duration = 2 })
+			else
+				StopFarm()
+			end
+		end,
+	})
+	FarmToggleRef = FarmToggle
+
+	Tabs.Farm:AddButton({
+		Title = "PANIC - Hentikan Paksa",
+		Description = "Hentikan segera, hapus progres tersimpan, buang loot server",
+		Callback = function()
+			PanicStop()
+		end,
+	})
+
+	AddInfoCard(Tabs.Farm, {
+		{ { "Status", "Standby" }, { "Fase", "Standby" }, { "Siklus", "#0" } },
+		{ { "Akses Rob", "Terbuka" }, { "Target", "-" }, { "Kas", "$?" } },
+		{ { "Timer Rob", "-" }, { "Jarak Sisa", "-" }, { "Untung Sesi", "$0" } },
+		{ { "Selesai", "0" }, { "Hasil Terakhir", "-" }, { "Tahap Valid", "0/6" } },
+	})
+
+	Elements.StatusRingkas = Tabs.Farm:AddParagraph({
+		Title = "Aktivitas Saat Ini",
+		Content = "Siap memulai siklus perampokan",
+	})
+	Elements.HasilRingkas = Tabs.Farm:AddParagraph({
+		Title = "Ringkasan Hasil",
+		Content = "Belum ada rampokan selesai",
+	})
+
+	Tabs.Atur:AddSection("Kecepatan")
+	Elements.SpeedCfg = AddDropdown(Tabs.Atur, "TravelSpeedSel", {
+		Title = "Kecepatan jalan raya",
+		Description = "Kecepatan gerak menuju titik dropoff",
+		Values = { "200", "400", "800", "1200" },
+		Default = tostring(CONFIG.TravelSpeed),
+		Callback = function(v)
+			CONFIG.TravelSpeed = tonumber(v) or CONFIG.TravelSpeed
+		end,
+	}) or nil
+	Elements.WalkCfg = AddDropdown(Tabs.Atur, "WalkSpeedSel", {
+		Title = "Kecepatan jalan kaki",
+		Description = "Berlaku hanya saat farm aktif",
+		Values = { "16", "60", "120", "200" },
+		Default = tostring(CONFIG.WalkSpeed),
+		Callback = function(v)
+			CONFIG.WalkSpeed = tonumber(v) or CONFIG.WalkSpeed
+			local _, _, hum = GetCharacter()
+			if hum and State.Running then hum.WalkSpeed = CONFIG.WalkSpeed end
+		end,
+	}) or nil
+
+	Tabs.Atur:AddSection("Daftar Target")
+	Elements.TargetInfo = Tabs.Atur:AddParagraph({ Title = "Info target", Content = "Pilih target di daftar untuk rincian kas" })
+	AddDropdown(Tabs.Atur, "TargetSel", {
+		Title = "Lihat target",
+		Description = "Diurutkan prioritas kas",
+		Values = (function()
+			local names = {}
+			for _, t in ipairs(TARGETS) do table.insert(names, t.name) end
+			return names
+		end)(),
+		Default = TARGETS[1] and TARGETS[1].name,
+		Callback = function(name)
+			for _, t in ipairs(TARGETS) do
+				if t.name == name then
+					Elements.TargetInfo:SetDesc(string.format("%s • ~%s • prioritas %d", t.name, FormatCash(t.cashEst), t.priority))
+					break
+				end
+			end
+		end,
+	})
+
+	Tabs.Pengaturan:AddSection("Perlindungan Sesi")
+	local AntiAFKToggle = AddToggle(Tabs.Pengaturan, "AntiAFKLock", {
+		Title = "Anti-AFK (Terkunci ON)",
+		Description = "Heartbeat otomatis tiap 60 detik • selalu aktif",
+		Default = true,
+		Callback = function(on)
+			if not on then
+				State.AntiAFK = true
+				AntiAFKStart()
+				Fluent:Notify({ Title = "Corsa Hub", Content = "Anti-AFK selalu aktif (terkunci)", Duration = 2 })
+				task.defer(function()
+					SyncingToggle = true
+					ToggleApply(AntiAFKToggle, true)
+					SyncingToggle = false
+				end)
+			end
+		end,
+	})
+
+	Tabs.Pengaturan:AddSection("Tampilan & Performa")
+	AddToggle(Tabs.Pengaturan, "StatusOverlay", {
+		Title = "Status di Atas Kepala",
+		Description = "Panel status ringkas di atas karakter saat farm aktif",
+		Default = true,
+		Callback = function(on)
+			State.Overlay = on
+			if on then
+				if State.Running then OverlayBuild() end
+			else
+				OverlayDestroy()
+			end
+		end,
+	})
+	AddToggle(Tabs.Pengaturan, "FPSBoost", {
+		Title = "FPS Boost (Grafis Rendah)",
+		Description = "Matikan bayangan & dekorasi terrain secara aman",
+		Default = false,
+		Callback = function(on)
+			ApplyLowGraphics(on)
+			Fluent:Notify({
+				Title = "Corsa Hub",
+				Content = on and "FPS Boost aktif" or "Grafis dipulihkan",
+				Duration = 2,
+			})
+		end,
+	})
+end
+
+-- ============================================================================
+-- LOOP UPDATE STATUS (bebas raw log, terstruktur & mudah dibaca)
+-- ============================================================================
+task.spawn(function()
+	local tick = 0
+	while not CORSA_UNLOADED do
+		task.wait(0.2)
+		tick = tick + 1
+		pcall(OverlayUpdate)
+		pcall(function()
+			local function setCell(label, text)
+				local v = Cells[label]
+				if v then v.Text = tostring(text) end
+			end
+
+			local statusTxt = State.Running and (State.Draining and "Menyelesaikan" or "Aktif") or "Berhenti"
+			setCell("Status", statusTxt)
+			setCell("Fase", State.Phase)
+			setCell("Siklus", "#" .. tostring(State.CycleId))
+
+			local aksesTxt = "Terbuka"
+			if State.RobberyLocked then
+				local left = math.max(0, math.ceil((tonumber(State.RobberyUnlockEnd) or 0) - Workspace:GetServerTimeNow()))
+				aksesTxt = left > 0 and ("Kunci " .. left .. "d") or "Terkunci"
+			end
+			setCell("Akses Rob", aksesTxt)
+			setCell("Target", tostring(State.Target and State.Target.name or State.TargetName))
+
+			if tick % 5 == 0 then
+				local cash = GetCash()
+				if cash >= 0 then State.CurrentCash = cash end
+				SyncJobAndRobberyStatus()
+			end
+			setCell("Kas", FormatCash(State.CurrentCash))
+
+			local robTxt = "-"
+			if State.HeistActive and State.HeistEndTime > 0 then
+				robTxt = math.max(0, math.ceil(State.HeistEndTime - time())) .. "d"
+			elseif State.HeistActive then
+				robTxt = "Jalan"
+			end
+			setCell("Timer Rob", robTxt)
+
+			local distTxt = "-"
+			if State.TravelProgress > 0 and State.TravelProgress < 1 then
+				distTxt = math.floor(State.TravelProgress * 100) .. "% (" .. FormatDistance(State.TravelRemaining) .. ")"
+			elseif State.DropoffActive and State.DropoffExpireTime > 0 then
+				distTxt = "Sisa " .. math.max(0, math.ceil(State.DropoffExpireTime - time())) .. "d"
+			end
+			setCell("Jarak Sisa", distTxt)
+			setCell("Untung Sesi", "+" .. FormatCash(State.SessionGain))
+			setCell("Selesai", tostring(State.TotalRobs))
+			setCell("Hasil Terakhir", State.LastDelta > 0 and ("+" .. FormatCash(State.LastDelta)) or "-")
+
+			local f = State.ValidationFlags
+			local passed = (f.teamVerified and 1 or 0)
+				+ (f.jobValidated and 1 or 0)
+				+ (f.promptTriggered and 1 or 0)
+				+ (f.heistStarted and 1 or 0)
+				+ (f.deliveryCompleted and 1 or 0)
+				+ (f.cashoutCompleted and 1 or 0)
+			setCell("Tahap Valid", passed .. "/6")
+
+			if Elements.StatusRingkas then
+				local line = State.ActionSummary
+				if State.ServerHint ~= "" then
+					line = line .. " • " .. State.ServerHint
+				end
+				Elements.StatusRingkas:SetDesc(line)
+			end
+			if Elements.HasilRingkas then
+				Elements.HasilRingkas:SetDesc(State.OutcomeSummary)
+			end
+		end)
+	end
+end)
+
+-- ============================================================================
+-- TOMBOL MELAYANG FLOATING CIRCLE: muncul hanya saat minimize, hilang saat expand & close
+-- ============================================================================
+local MinBtn = {
+	Gui = nil,
+	Btn = nil,
+	Dragging = false,
+	ActiveInput = nil,
+	StartPos = nil,
+	StartUIPos = nil,
+	Moved = 0,
+	Minimized = false,
+	Closed = false,
+	LastToggle = 0,
+	HiddenTargets = {},
+	WatchConn = nil,
+}
+
+local function DestroyMinButton()
+	MinBtn.Closed = true
+	MinBtn.Dragging = false
+	MinBtn.ActiveInput = nil
+	MinBtn.HiddenTargets = {}
+	if MinBtn.WatchConn then
+		pcall(function() MinBtn.WatchConn:Disconnect() end)
+		MinBtn.WatchConn = nil
+	end
+	if MinBtn.Gui then
+		pcall(function() MinBtn.Gui:Destroy() end)
+	end
+	MinBtn.Gui, MinBtn.Btn = nil, nil
+end
+
+local function GetWindowMainObj()
+	if not Window then return nil end
+	return Window.MainFrame or Window.Root or Window.Instance
+end
+
+local function IsWindowDestroyed()
+	if not Window then return true end
+	if Window.Destroyed == true then return true end
+	local mainObj = GetWindowMainObj()
+	if mainObj and typeof(mainObj) == "Instance" and not mainObj.Parent then
+		return true
+	end
+	return false
+end
+
+local function DetectWindowMinimizedFromUI()
+	local mainObj = GetWindowMainObj()
+	if not mainObj or typeof(mainObj) ~= "Instance" then
+		return MinBtn.Minimized
+	end
+	local hidden = false
+	local okVis, vis = pcall(function() return mainObj.Visible end)
+	if okVis and vis == false then
+		hidden = true
+	end
+	local sg = mainObj:FindFirstAncestorWhichIsA("ScreenGui")
+	if sg then
+		local okEn, en = pcall(function() return sg.Enabled end)
+		if okEn and en == false then
+			hidden = true
+		end
+	end
+	return hidden
+end
+
+local function CollectFluentTargets()
+	local targets = {}
+	local seen = {}
+	local function addObj(obj)
+		if typeof(obj) == "Instance" and not seen[obj] then
+			if obj:IsA("ScreenGui") or obj:IsA("GuiObject") then
+				seen[obj] = true
+				table.insert(targets, obj)
+			end
+		end
+	end
+
+	if Window then
+		addObj(Window.Root)
+		addObj(Window.Instance)
+		addObj(Window.MainFrame)
+	end
+	local fl = getgenv().Fluent
+	if type(fl) == "table" then
+		addObj(fl.GUI)
+	end
+
+	for _, parentObj in ipairs({ GUI_PARENT, game:GetService("CoreGui") }) do
+		if typeof(parentObj) == "Instance" then
+			for _, sg in ipairs(parentObj:GetChildren()) do
+				if sg:IsA("ScreenGui") and sg.Name ~= "CorsaMinButton" and sg.Name ~= OVERLAY_NAME then
+					for _, desc in ipairs(sg:GetDescendants()) do
+						if desc:IsA("TextLabel") and desc.Text == "Corsa Hub" then
+							addObj(sg)
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	return targets
+end
+
+local function SyncBubbleVisibility()
+	if not MinBtn.Btn then return end
+	if MinBtn.Closed or IsWindowDestroyed() then
+		MinBtn.Btn.Visible = false
+		return
+	end
+	MinBtn.Minimized = DetectWindowMinimizedFromUI()
+	MinBtn.Btn.Visible = MinBtn.Minimized and true or false
+	MinBtn.Btn.Text = "C"
+end
+
+local function SetHubWindowVisible(visible)
+	if MinBtn.Closed or IsWindowDestroyed() then
+		DestroyMinButton()
+		return
+	end
+	local now = os.clock()
+	if now - (MinBtn.LastToggle or 0) < 0.15 then return end
+	MinBtn.LastToggle = now
+
+	local wantVisible = visible and true or false
+	local targets = CollectFluentTargets()
+
+	if not wantVisible then
+		MinBtn.HiddenTargets = {}
+		for _, obj in ipairs(targets) do
+			if obj.Parent then
+				if obj:IsA("ScreenGui") then
+					MinBtn.HiddenTargets[obj] = obj.Enabled
+					obj.Enabled = false
+				elseif obj:IsA("GuiObject") then
+					MinBtn.HiddenTargets[obj] = obj.Visible
+					obj.Visible = false
+				end
+			end
+		end
+		MinBtn.Minimized = true
+	else
+		for obj, prev in pairs(MinBtn.HiddenTargets) do
+			if obj and obj.Parent then
+				if obj:IsA("ScreenGui") then
+					obj.Enabled = prev and true or false
+				elseif obj:IsA("GuiObject") then
+					obj.Visible = prev and true or false
+				end
+			end
+		end
+		for _, obj in ipairs(targets) do
+			if obj and obj.Parent and MinBtn.HiddenTargets[obj] == nil then
+				if obj:IsA("ScreenGui") then
+					obj.Enabled = true
+				elseif obj:IsA("GuiObject") then
+					obj.Visible = true
+				end
+			end
+		end
+		MinBtn.HiddenTargets = {}
+		MinBtn.Minimized = false
+	end
+
+	SyncBubbleVisibility()
+end
+
+local function BuildMinButton()
+	if MinBtn.Gui or not Window then return end
+	MinBtn.Closed = false
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "CorsaMinButton"
+	sg.ResetOnSpawn = false
+	sg.IgnoreGuiInset = true
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	sg.DisplayOrder = 9999
+	sg.Parent = GUI_PARENT
+
+	local b = Instance.new("TextButton")
+	b.Name = "Bubble"
+	b.AnchorPoint = Vector2.new(0, 0)
+	b.Size = UDim2.fromOffset(54, 54)
+	b.Position = UDim2.fromOffset(20, 220)
+	b.BackgroundColor3 = THEME.Background
+	b.BackgroundTransparency = 0.08
+	b.BorderSizePixel = 0
+	b.Text = "C"
+	b.Font = Enum.Font.GothamBlack
+	b.TextSize = 20
+	b.TextColor3 = THEME.AccentLight
+	b.AutoButtonColor = true
+	b.Active = true
+	b.Visible = false
+	b.Parent = sg
+
+	local aspect = Instance.new("UIAspectRatioConstraint", b)
+	aspect.AspectRatio = 1
+	aspect.DominantAxis = Enum.DominantAxis.Width
+
+	local corner = Instance.new("UICorner", b)
+	corner.CornerRadius = UDim.new(1, 0)
+
+	local stroke = Instance.new("UIStroke", b)
+	stroke.Color = THEME.Accent
+	stroke.Thickness = 1.5
+	stroke.Transparency = 0.2
+
+	MinBtn.Gui, MinBtn.Btn = sg, b
+
+	local function clampBtn()
+		local cam = Workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		b.Position = UDim2.fromOffset(
+			math.clamp(b.Position.X.Offset, 12, math.max(12, vp.X - 66)),
+			math.clamp(b.Position.Y.Offset, 12, math.max(12, vp.Y - 66))
+		)
+	end
+	clampBtn()
+
+	b.InputBegan:Connect(function(input)
+		local ui = input.UserInputType
+		if ui == Enum.UserInputType.MouseButton1 or ui == Enum.UserInputType.Touch then
+			MinBtn.Dragging = true
+			MinBtn.ActiveInput = input
+			MinBtn.StartPos = Vector2.new(input.Position.X, input.Position.Y)
+			MinBtn.StartUIPos = b.Position
+			MinBtn.Moved = 0
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not MinBtn.Dragging or input ~= MinBtn.ActiveInput then return end
+		local ui = input.UserInputType
+		if ui == Enum.UserInputType.Touch or ui == Enum.UserInputType.MouseMovement then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - MinBtn.StartPos
+			if delta.Magnitude > MinBtn.Moved then MinBtn.Moved = delta.Magnitude end
+			b.Position = UDim2.fromOffset(MinBtn.StartUIPos.X.Offset + delta.X, MinBtn.StartUIPos.Y.Offset + delta.Y)
+			clampBtn()
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if not MinBtn.Dragging or input ~= MinBtn.ActiveInput then return end
+		local wasTap = MinBtn.Moved < 14
+		MinBtn.Dragging = false
+		MinBtn.ActiveInput = nil
+		clampBtn()
+		if wasTap then
+			SetHubWindowVisible(true)
+		end
+	end)
+
+	local watchTarget = GetWindowMainObj()
+	if typeof(watchTarget) == "Instance" then
+		MinBtn.WatchConn = watchTarget.AncestryChanged:Connect(function(_, parent)
+			if not parent and not CORSA_UNLOADED then
+				DestroyMinButton()
+			end
+		end)
+	end
+	if type(Window.Destroy) == "function" then
+		local origDestroy = Window.Destroy
+		Window.Destroy = function(self, ...)
+			DestroyMinButton()
+			return origDestroy(self, ...)
+		end
+	end
+
+	task.spawn(function()
+		while not CORSA_UNLOADED and not MinBtn.Closed and MinBtn.Gui do
+			task.wait(0.2)
+			if IsWindowDestroyed() then
+				DestroyMinButton()
+				break
+			end
+			SyncBubbleVisibility()
+		end
+	end)
+end
+
+if Window then
+	BuildMinButton()
+	pcall(function()
+		local tb = Window.TitleBar
+		local minBtn = tb and (tb.MinButton or tb.MinimizeButton)
+		if minBtn then
+			minBtn.Callback = function()
+				SetHubWindowVisible(MinBtn.Minimized)
+			end
+			if type(minBtn.MouseButton1Click) == "RBXScriptSignal" then
+				minBtn.MouseButton1Click:Connect(function()
+					SetHubWindowVisible(MinBtn.Minimized)
+				end)
+			end
+		end
+		local closeBtn = tb and (tb.CloseButton or tb.ExitButton)
+		if closeBtn and type(closeBtn.MouseButton1Click) == "RBXScriptSignal" then
+			closeBtn.MouseButton1Click:Connect(function()
+				task.defer(function()
+					if IsWindowDestroyed() then
+						DestroyMinButton()
+					end
+				end)
+			end)
+		end
+	end)
+end
+
+-- ============================================================================
+-- EKSPOR GLOBAL + PEMBERSIH PENUH
+-- ============================================================================
+local function FullCleanup()
+	CORSA_UNLOADED = true
+	State.RunGen = State.RunGen + 1
+	AntiAFK.Enabled = false
+	if AntiAFK.Conn then AntiAFK.Conn:Disconnect(); AntiAFK.Conn = nil end
+	State.Draining = false
+	State.StopRequested = true
+	State.Running = false
+	ClearCycleCache()
+	ResetActiveRobState()
+	RestoreNormalSpeed()
+	OverlayDestroy()
+	DestroyMinButton()
+	if Fluent then
+		pcall(function() Fluent:Destroy() end)
+		pcall(function() if Fluent.GUI then Fluent.GUI:Destroy() end end)
+	end
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	if player == LocalPlayer then FullCleanup() end
+end)
+
+getgenv().CORSA_CRIMINAL_HUB = {
+	Start = function() RunFarmCycle() end,
+	Stop = function() StopFarm() end,
+	ForceStop = function() PanicStop() end,
+	ResetSpeed = function() RestoreNormalSpeed() end,
+	Cleanup = function() FullCleanup() end,
+	ToggleWindow = function() SetHubWindowVisible(MinBtn.Minimized) end,
+	Minimize = function() SetHubWindowVisible(false) end,
+	Restore = function() SetHubWindowVisible(true) end,
+	Panic = function() PanicStop() end,
+	Drain = function()
+		State.Draining = true
+		SetPhase(PHASE.DRAINING, "Menyelesaikan", "Menyelesaikan proses berjalan sebelum berhenti...")
+	end,
+	Resume = function() return TryResumePending() end,
+	AntiAFK = {
+		Beat = function() return AntiAFKBeat() end,
+		Info = function() return { Enabled = AntiAFK.Conn ~= nil, Beats = AntiAFK.Beats, LastBeat = AntiAFK.LastBeat } end,
+	},
+	LowGraphics = function(on) ApplyLowGraphics(on) end,
+	Window = Window,
+	State = State,
+}
+
+if not Fluent then
+	warn("[Corsa Hub] Fluent UI tidak tersedia - farm dijalankan tanpa antarmuka")
+	task.wait(1)
+	RunFarmCycle()
+else
+	pcall(function()
+		Fluent:Notify({
+			Title = "Corsa Criminal Hub v4.4",
+			Content = "Full version siap • tab Farm aktif, teks jelas, off instan saat idle & cek job ketat",
+			Duration = 5,
+		})
+	end)
+end
